@@ -155,6 +155,8 @@ jobs:
             test_group: schema_and_correctness
             start_offset: 30
             marker_filter: 'schema_evolution or correctness'
+            # The evolve-schema tests read the connector's JMX counters through Jolokia.
+            jmx: 'true'
           - platform: apache
             platform_version: '4.4.0'
             snowflake_cloud: 'AWS'
@@ -199,6 +201,8 @@ jobs:
             test_group: schema_and_correctness
             start_offset: 150
             marker_filter: 'schema_evolution or correctness'
+            # The evolve-schema tests read the connector's JMX counters through Jolokia.
+            jmx: 'true'
           - platform: confluent
             platform_version: '8.4.0'
             snowflake_cloud: 'AWS'
@@ -230,6 +234,7 @@ jobs:
         marker-filter: ${{ matrix.marker_filter }}
         test-group: ${{ matrix.test_group }}
         functional-test-delay: '5'
+        jmx: ${{ matrix.jmx || 'false' }}
 
   fault_injection:
     # Exercises error-recovery paths using mitmproxy to inject HTTP 410 responses.
@@ -262,6 +267,7 @@ jobs:
         with-mitmproxy: 'true'
         marker-filter: 'fault_injection'
         test-group: fault-injection
+        jmx: 'true'
 
   https_proxy:
     # Verifies that the connector routes JDBC and SDK traffic through the configured forward proxy.
