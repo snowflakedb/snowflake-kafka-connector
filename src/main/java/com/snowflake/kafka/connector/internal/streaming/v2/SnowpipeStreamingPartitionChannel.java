@@ -317,25 +317,14 @@ public class SnowpipeStreamingPartitionChannel implements TopicPartitionChannel 
     REDELIVER
   }
 
-  /** The SDK's error code name for a call whose retries for transient failures ran out. */
-  private static final String HTTP_RETRIES_EXHAUSTED_ERROR = "HttpRetriesExhaustedError";
-
-  /**
-   * Max consecutive redeliveries after exhausted evolve-schema retries before failing the task.
-   * Each call can take about 3 minutes of SDK retries, so this fails the task after an outage of
-   * about 15 minutes instead of stalling the partition silently.
-   */
-  static final int MAX_CONSECUTIVE_EVOLVE_SCHEMA_REDELIVERIES = 5;
-
-  /** Consecutive redeliveries after exhausted evolve-schema retries; reset by a successful call. */
-  private int consecutiveEvolveSchemaRedeliveries = 0;
-
   /**
    * Evolves the pipe's table to {@code record}'s schema. A request Snowflake declines ({@code
    * SfApiUserError}: an invalid schema, or a pipe, table, or channel it can't find) sends the
    * record to the error handler. A client-invalid error reopens the channel, which recreates the
-   * client, and exhausted retries leave the record for redelivery; both are bounded. Any other
-   * failure fails the task.
+   * client. Exhausted retries leave the record for redelivery and pause calls for the task's other
+   * channels, so a Snowflake outage costs one blocking call per pause; after {@link
+   * PipeSchemaEvolver#MAX_CONSECUTIVE_RETRIES_EXHAUSTED} in a row the task fails. Any other failure
+   * fails the task.
    */
   private EvolveSchemaStep evolveSchema(SinkRecord kafkaSinkRecord, SnowflakeSinkRecord record) {
     try {
@@ -351,7 +340,11 @@ public class SnowpipeStreamingPartitionChannel implements TopicPartitionChannel 
                   kafkaSinkRecord.kafkaOffset(),
                   kafkaSinkRecord.valueSchema(),
                   record.getSchema());
-      consecutiveEvolveSchemaRedeliveries = 0;
+      if (result == PipeSchemaEvolver.Result.PAUSED) {
+        // An earlier call ran out of retries; leave the record for redelivery without a call.
+        snowflakeTelemetryChannelStatus.incEvolveSchemaRedeliveredCount();
+        return EvolveSchemaStep.REDELIVER;
+      }
       if (result == PipeSchemaEvolver.Result.EVOLVED) {
         snowflakeTelemetryChannelStatus.incEvolveSchemaCallCount();
       } else if (result == PipeSchemaEvolver.Result.NOT_ENABLED) {
@@ -364,22 +357,22 @@ public class SnowpipeStreamingPartitionChannel implements TopicPartitionChannel 
         recoverChannel(e, "EVOLVE_SCHEMA_CLIENT_INVALID");
         return EvolveSchemaStep.REDELIVER;
       }
-      if (HTTP_RETRIES_EXHAUSTED_ERROR.equals(e.getErrorCodeName())) {
-        consecutiveEvolveSchemaRedeliveries++;
-        if (consecutiveEvolveSchemaRedeliveries > MAX_CONSECUTIVE_EVOLVE_SCHEMA_REDELIVERIES) {
+      if (PipeSchemaEvolver.HTTP_RETRIES_EXHAUSTED_ERROR.equals(e.getErrorCodeName())) {
+        int exhausted = pipeSchemaEvolver.get().consecutiveRetriesExhausted();
+        if (exhausted > PipeSchemaEvolver.MAX_CONSECUTIVE_RETRIES_EXHAUSTED) {
           throw new ConnectException(
               String.format(
-                  "Channel %s: evolve-schema failed after its retries %d times in a row",
-                  channelName, MAX_CONSECUTIVE_EVOLVE_SCHEMA_REDELIVERIES),
+                  "Channel %s: evolve-schema calls ran out of retries %d times in a row",
+                  channelName, PipeSchemaEvolver.MAX_CONSECUTIVE_RETRIES_EXHAUSTED),
               e);
         }
         LOGGER.warn(
             "Evolve-schema failed transiently for channel {} at offset {} ({}/{}); the record will"
-                + " be redelivered: {}",
+                + " be redelivered, and calls for new schemas pause: {}",
             channelName,
             kafkaSinkRecord.kafkaOffset(),
-            consecutiveEvolveSchemaRedeliveries,
-            MAX_CONSECUTIVE_EVOLVE_SCHEMA_REDELIVERIES,
+            exhausted,
+            PipeSchemaEvolver.MAX_CONSECUTIVE_RETRIES_EXHAUSTED,
             e.getMessage());
         snowflakeTelemetryChannelStatus.incEvolveSchemaRedeliveredCount();
         return EvolveSchemaStep.REDELIVER;

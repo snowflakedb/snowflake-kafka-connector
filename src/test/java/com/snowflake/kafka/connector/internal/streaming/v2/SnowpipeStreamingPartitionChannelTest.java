@@ -12,6 +12,7 @@ import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockingDetails;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
@@ -59,6 +60,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Predicate;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.connect.data.Schema;
@@ -845,29 +847,58 @@ class SnowpipeStreamingPartitionChannelTest {
   }
 
   @Test
-  void insertRecord_evolveSchemaRetriesExhaustedTooOften_failsTask() {
-    SnowpipeStreamingPartitionChannel channel = createEvolveSchemaChannel();
+  void insertRecord_evolveSchemaRetriesExhausted_pausesCallsForOtherChannels() {
+    AtomicLong now = new AtomicLong();
+    PipeSchemaEvolver evolver = new PipeSchemaEvolver(now::get);
+    SnowpipeStreamingPartitionChannel first = createEvolveSchemaChannel(evolver);
+    SnowpipeStreamingPartitionChannel second = createEvolveSchemaChannel(evolver);
     trackingClient.evolveSchemaFailure = sdkError("HttpRetriesExhaustedError", 500, null);
-    channel.getChannel();
+    first.getChannel();
+    second.getChannel();
 
-    for (int i = 0;
-        i < SnowpipeStreamingPartitionChannel.MAX_CONSECUTIVE_EVOLVE_SCHEMA_REDELIVERIES;
-        i++) {
-      assertFalse(channel.insertRecord(buildStructRecord(0)));
-    }
-    assertThrows(ConnectException.class, () -> channel.insertRecord(buildStructRecord(0)));
+    assertFalse(first.insertRecord(buildStructRecord(0)));
+    // The other channel redelivers its record without a blocking call of its own.
+    assertFalse(second.insertRecord(buildStructRecord(0)));
+    verify(trackingClient, times(1)).evolveSchema(any(), any(), eq(false));
+    verify(mockTaskMetrics, never()).markRecordsAppended(anyLong());
+
+    // After the pause, the next record calls again.
+    trackingClient.evolveSchemaFailure = null;
+    now.addAndGet(PipeSchemaEvolver.RETRIES_EXHAUSTED_PAUSE.toNanos());
+    assertTrue(second.insertRecord(buildStructRecord(0)));
+    verify(trackingClient, times(2)).evolveSchema(any(), any(), eq(false));
   }
 
   @Test
-  void insertRecord_evolveSchemaSuccess_resetsTheRedeliveryCount() {
-    SnowpipeStreamingPartitionChannel channel = createEvolveSchemaChannel();
+  void insertRecord_evolveSchemaRetriesExhaustedTooOften_failsTask() {
+    AtomicLong now = new AtomicLong();
+    PipeSchemaEvolver evolver = new PipeSchemaEvolver(now::get);
+    // Two channels share the count, as channels rebuilt by a rebalance do.
+    SnowpipeStreamingPartitionChannel first = createEvolveSchemaChannel(evolver);
+    SnowpipeStreamingPartitionChannel second = createEvolveSchemaChannel(evolver);
+    trackingClient.evolveSchemaFailure = sdkError("HttpRetriesExhaustedError", 500, null);
+    first.getChannel();
+    second.getChannel();
+
+    for (int i = 0; i < PipeSchemaEvolver.MAX_CONSECUTIVE_RETRIES_EXHAUSTED; i++) {
+      SnowpipeStreamingPartitionChannel channel = i % 2 == 0 ? first : second;
+      assertFalse(channel.insertRecord(buildStructRecord(0)));
+      now.addAndGet(PipeSchemaEvolver.RETRIES_EXHAUSTED_PAUSE.toNanos());
+    }
+    assertThrows(ConnectException.class, () -> second.insertRecord(buildStructRecord(0)));
+  }
+
+  @Test
+  void insertRecord_evolveSchemaSuccess_resetsTheRetriesExhaustedCount() {
+    AtomicLong now = new AtomicLong();
+    PipeSchemaEvolver evolver = new PipeSchemaEvolver(now::get);
+    SnowpipeStreamingPartitionChannel channel = createEvolveSchemaChannel(evolver);
     SFException exhausted = sdkError("HttpRetriesExhaustedError", 500, null);
     trackingClient.evolveSchemaFailure = exhausted;
     channel.getChannel();
-    for (int i = 0;
-        i < SnowpipeStreamingPartitionChannel.MAX_CONSECUTIVE_EVOLVE_SCHEMA_REDELIVERIES;
-        i++) {
+    for (int i = 0; i < PipeSchemaEvolver.MAX_CONSECUTIVE_RETRIES_EXHAUSTED; i++) {
       assertFalse(channel.insertRecord(buildStructRecord(0)));
+      now.addAndGet(PipeSchemaEvolver.RETRIES_EXHAUSTED_PAUSE.toNanos());
     }
 
     trackingClient.evolveSchemaFailure = null;
@@ -935,13 +966,20 @@ class SnowpipeStreamingPartitionChannelTest {
 
   /** A channel with an evolver, on a spy of the tracking client so its calls can be verified. */
   private SnowpipeStreamingPartitionChannel createEvolveSchemaChannel() {
-    trackingClient = spy(trackingClient);
+    return createEvolveSchemaChannel(new PipeSchemaEvolver());
+  }
+
+  /** A channel with {@code evolver}, on a spy of the tracking client, shared by every channel. */
+  private SnowpipeStreamingPartitionChannel createEvolveSchemaChannel(PipeSchemaEvolver evolver) {
+    if (!mockingDetails(trackingClient).isSpy()) {
+      trackingClient = spy(trackingClient);
+    }
     return createPartitionChannel(
         invalidClient -> {
           throw new UnsupportedOperationException("ClientRecreator not wired in this test");
         },
         mockTaskMetrics,
-        Optional.of(new PipeSchemaEvolver()));
+        Optional.of(evolver));
   }
 
   @Test
