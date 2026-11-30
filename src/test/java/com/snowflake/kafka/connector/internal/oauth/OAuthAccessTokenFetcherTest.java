@@ -11,6 +11,7 @@ import static org.mockito.Mockito.when;
 import com.snowflake.kafka.connector.internal.EmbeddedProxyServer;
 import com.snowflake.kafka.connector.internal.JdbcPropertyKeys;
 import com.snowflake.kafka.connector.internal.SnowflakeKafkaConnectorException;
+import com.sun.net.httpserver.HttpServer;
 import com.sun.net.httpserver.HttpsConfigurator;
 import com.sun.net.httpserver.HttpsServer;
 import java.io.IOException;
@@ -27,10 +28,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
+import java.util.concurrent.atomic.AtomicInteger;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
 import net.snowflake.client.internal.core.HttpClientSettingsKey;
 import net.snowflake.client.jdbc.internal.apache.http.HttpVersion;
+import net.snowflake.client.jdbc.internal.apache.http.client.config.RequestConfig;
 import net.snowflake.client.jdbc.internal.apache.http.client.methods.CloseableHttpResponse;
 import net.snowflake.client.jdbc.internal.apache.http.client.methods.HttpPost;
 import net.snowflake.client.jdbc.internal.apache.http.client.methods.HttpUriRequest;
@@ -69,7 +72,8 @@ class OAuthAccessTokenFetcherTest {
             new Password("client_secret"),
             Optional.of(new Password("my_refresh_token")),
             Optional.empty(),
-            httpClient);
+            httpClient,
+            RequestConfig.DEFAULT);
 
     assertThat(token).isEqualTo("my-access-token");
     HttpPost request = sentRequest();
@@ -91,7 +95,8 @@ class OAuthAccessTokenFetcherTest {
             new Password("client_secret"),
             Optional.empty(),
             Optional.empty(),
-            httpClient);
+            httpClient,
+            RequestConfig.DEFAULT);
 
     assertThat(token).isEqualTo("cc-token");
     assertThat(requestBody(sentRequest())).isEqualTo("grant_type=client_credentials");
@@ -110,7 +115,8 @@ class OAuthAccessTokenFetcherTest {
                     new Password("client_secret"),
                     Optional.of(new Password("token")),
                     Optional.empty(),
-                    httpClient))
+                    httpClient,
+                    RequestConfig.DEFAULT))
         .matches(exception -> exception.getCode().equals("1004"));
 
     // A 401 is a permanent auth error -- it must not be retried.
@@ -130,7 +136,8 @@ class OAuthAccessTokenFetcherTest {
                     new Password("client_secret"),
                     Optional.of(new Password("token")),
                     Optional.empty(),
-                    httpClient))
+                    httpClient,
+                    RequestConfig.DEFAULT))
         .matches(exception -> exception.getCode().equals("1004"));
   }
 
@@ -148,7 +155,8 @@ class OAuthAccessTokenFetcherTest {
                     new Password("client_secret"),
                     Optional.of(new Password("token")),
                     Optional.empty(),
-                    httpClient))
+                    httpClient,
+                    RequestConfig.DEFAULT))
         .matches(exception -> exception.getCode().equals("1004"));
   }
 
@@ -165,7 +173,8 @@ class OAuthAccessTokenFetcherTest {
             new Password("client_secret"),
             Optional.of(new Password("token")),
             Optional.empty(),
-            httpClient);
+            httpClient,
+            RequestConfig.DEFAULT);
 
     assertThat(token).isEqualTo("retry-token");
     verify(httpClient, times(2)).execute(any(HttpUriRequest.class));
@@ -181,7 +190,8 @@ class OAuthAccessTokenFetcherTest {
         new Password("client_secret"),
         Optional.of(new Password("my_refresh_token")),
         Optional.of("session:role:MY_ROLE"),
-        httpClient);
+        httpClient,
+        RequestConfig.DEFAULT);
 
     assertThat(requestBody(sentRequest())).contains("scope=session%3Arole%3AMY_ROLE");
   }
@@ -196,9 +206,65 @@ class OAuthAccessTokenFetcherTest {
         new Password("client_secret"),
         Optional.of(new Password("my_refresh_token")),
         Optional.empty(),
-        httpClient);
+        httpClient,
+        RequestConfig.DEFAULT);
 
     assertThat(requestBody(sentRequest())).doesNotContain("scope=");
+  }
+
+  @Test
+  void fetchAccessToken_endpointRedirects_failsWithoutSendingSecretToRedirectTarget()
+      throws Exception {
+    AtomicInteger redirectTargetRequests = new AtomicInteger();
+    HttpServer redirectTarget = localServer();
+    redirectTarget.createContext(
+        "/",
+        exchange -> {
+          redirectTargetRequests.incrementAndGet();
+          byte[] response = "{\"access_token\": \"leaked-token\"}".getBytes(StandardCharsets.UTF_8);
+          exchange.sendResponseHeaders(200, response.length);
+          try (OutputStream out = exchange.getResponseBody()) {
+            out.write(response);
+          }
+        });
+    HttpServer tokenEndpoint = localServer();
+    tokenEndpoint.createContext(
+        "/oauth/token-request",
+        exchange -> {
+          exchange
+              .getResponseHeaders()
+              .add(
+                  "Location",
+                  "http://127.0.0.1:"
+                      + redirectTarget.getAddress().getPort()
+                      + "/oauth/token-request");
+          exchange.sendResponseHeaders(302, -1);
+          exchange.close();
+        });
+    redirectTarget.start();
+    tokenEndpoint.start();
+    try {
+      assertThatExceptionOfType(SnowflakeKafkaConnectorException.class)
+          .isThrownBy(
+              () ->
+                  OAuthAccessTokenFetcher.fetchAccessToken(
+                      OAuthURL.from(
+                          "http://localhost:"
+                              + tokenEndpoint.getAddress().getPort()
+                              + "/oauth/token-request"),
+                      "client_id",
+                      new Password("client_secret"),
+                      Optional.empty(),
+                      Optional.empty(),
+                      new Properties()))
+          .matches(exception -> exception.getCode().equals("1004"));
+      assertThat(redirectTargetRequests.get())
+          .as("the client secret must not follow the redirect")
+          .isZero();
+    } finally {
+      tokenEndpoint.stop(0);
+      redirectTarget.stop(0);
+    }
   }
 
   @Test
@@ -364,6 +430,10 @@ class OAuthAccessTokenFetcherTest {
     assertThat(fetch.tunneledConnects())
         .as("the token request must reach the endpoint through the proxy")
         .isPositive();
+  }
+
+  private static HttpServer localServer() throws IOException {
+    return HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
   }
 
   private void respondWith(CloseableHttpResponse response) throws IOException {

@@ -24,6 +24,7 @@ import net.snowflake.client.internal.core.HttpClientSettingsKey;
 import net.snowflake.client.internal.core.HttpUtil;
 import net.snowflake.client.internal.core.SFException;
 import net.snowflake.client.internal.core.SFSession;
+import net.snowflake.client.jdbc.internal.apache.http.client.config.RequestConfig;
 import net.snowflake.client.jdbc.internal.apache.http.client.methods.CloseableHttpResponse;
 import net.snowflake.client.jdbc.internal.apache.http.client.methods.HttpPost;
 import net.snowflake.client.jdbc.internal.apache.http.entity.ContentType;
@@ -74,7 +75,9 @@ public class OAuthAccessTokenFetcher {
    * request is sent with the HTTP client the Snowflake JDBC driver builds for {@code
    * jdbcProperties}, so it reaches the token endpoint exactly the way the JDBC connection reaches
    * Snowflake: the same proxy selection, proxy credentials, bypass list, TLS settings and
-   * certificate revocation checks. The client is shared with the driver and stays open.
+   * certificate revocation checks. The client is shared with the driver and stays open. Unlike the
+   * driver's own requests, the token request does not follow redirects, so the client secret in its
+   * {@code Authorization} header is only ever sent to {@code url}; a redirect fails the fetch.
    *
    * @param url OAuth server URL (scheme, host, port, path)
    * @param clientId OAuth client ID
@@ -95,7 +98,15 @@ public class OAuthAccessTokenFetcher {
       Optional<String> scope,
       Properties jdbcProperties) {
     CloseableHttpClient httpClient = HttpUtil.getHttpClient(jdbcHttpClientSettings(jdbcProperties));
-    return fetchAccessToken(url, clientId, clientSecret, refreshToken, scope, httpClient);
+    // A per-request config replaces the client's default instead of merging with it, so start from
+    // the driver's defaults to keep its timeouts. The driver's default is only initialized once a
+    // client has been built, hence after getHttpClient.
+    RequestConfig requestConfig =
+        RequestConfig.copy(HttpUtil.getRequestConfigWithoutCookies())
+            .setRedirectsEnabled(false)
+            .build();
+    return fetchAccessToken(
+        url, clientId, clientSecret, refreshToken, scope, httpClient, requestConfig);
   }
 
   /**
@@ -123,7 +134,8 @@ public class OAuthAccessTokenFetcher {
       Password clientSecret,
       Optional<Password> refreshToken,
       Optional<String> scope,
-      CloseableHttpClient httpClient) {
+      CloseableHttpClient httpClient,
+      RequestConfig requestConfig) {
     String basicAuth =
         BASIC_AUTH_HEADER_PREFIX
             + Base64.getEncoder()
@@ -175,6 +187,7 @@ public class OAuthAccessTokenFetcher {
           .get(
               () -> {
                 HttpPost request = new HttpPost(tokenUri);
+                request.setConfig(requestConfig);
                 request.setHeader("Authorization", basicAuth);
                 request.setEntity(
                     new StringEntity(
