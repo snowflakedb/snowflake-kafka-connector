@@ -24,6 +24,7 @@ import io.confluent.kafka.schemaregistry.testutil.MockSchemaRegistry;
 import io.confluent.kafka.serializers.AbstractKafkaSchemaSerDeConfig;
 import io.confluent.kafka.serializers.KafkaAvroDeserializerConfig;
 import io.confluent.kafka.serializers.KafkaAvroSerializer;
+import java.io.ByteArrayOutputStream;
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -33,13 +34,18 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.function.Function;
 import java.util.stream.Stream;
 import org.apache.avro.LogicalTypes;
 import org.apache.avro.Schema;
 import org.apache.avro.SchemaBuilder;
 import org.apache.avro.generic.GenericData;
+import org.apache.avro.generic.GenericDatumWriter;
 import org.apache.avro.generic.GenericRecord;
+import org.apache.avro.io.BinaryEncoder;
+import org.apache.avro.io.EncoderFactory;
 import org.apache.kafka.common.config.ConfigException;
+import org.apache.kafka.common.header.internals.RecordHeaders;
 import org.apache.kafka.connect.data.SchemaAndValue;
 import org.apache.kafka.connect.errors.DataException;
 import org.apache.kafka.connect.sink.SinkRecord;
@@ -52,6 +58,13 @@ import org.junit.jupiter.params.provider.MethodSource;
 class V3SnowpipeAvroConverterTest {
 
   private static final String TOPIC = "topic";
+  private static final String ORDERS = "orders-7f3a";
+  private static final String EVENT_READER =
+      "{\"type\":\"record\",\"name\":\"Event\",\"namespace\":\"t\",\"fields\":["
+          + "{\"name\":\"id\",\"type\":\"string\"},"
+          + "{\"name\":\"count\",\"type\":\"long\"},"
+          + "{\"name\":\"ratio\",\"type\":\"double\"},"
+          + "{\"name\":\"source\",\"type\":\"string\",\"default\":\"legacy\"}]}";
 
   // Same settings as the Snowpipe Streaming SDK row serializer.
   private static final ObjectMapper SDK_MAPPER =
@@ -222,6 +235,10 @@ class V3SnowpipeAvroConverterTest {
             integerDecimal(20),
             unscaled("-9223372036854775809")),
         Arguments.of(
+            "nullable decimal without scale",
+            Schema.createUnion(Schema.create(Schema.Type.NULL), integerDecimal(10)),
+            unscaled("12")),
+        Arguments.of(
             "38-digit decimal without scale",
             integerDecimal(38),
             unscaled("12345678901234567890123456789012345678")),
@@ -270,7 +287,481 @@ class V3SnowpipeAvroConverterTest {
             Schema.create(Schema.Type.DOUBLE),
             Double.NEGATIVE_INFINITY),
         Arguments.of(
-            "float positive infinity", Schema.create(Schema.Type.FLOAT), Float.POSITIVE_INFINITY));
+            "float positive infinity", Schema.create(Schema.Type.FLOAT), Float.POSITIVE_INFINITY),
+        Arguments.of("float not exactly representable", Schema.create(Schema.Type.FLOAT), 0.1f),
+        Arguments.of("float NaN", Schema.create(Schema.Type.FLOAT), Float.NaN),
+        Arguments.of(
+            "float negative infinity", Schema.create(Schema.Type.FLOAT), Float.NEGATIVE_INFINITY),
+        Arguments.of("float max", Schema.create(Schema.Type.FLOAT), Float.MAX_VALUE),
+        Arguments.of("double large exponent", Schema.create(Schema.Type.DOUBLE), 1e20),
+        Arguments.of("int min", Schema.create(Schema.Type.INT), Integer.MIN_VALUE),
+        Arguments.of("long max", Schema.create(Schema.Type.LONG), Long.MAX_VALUE),
+        Arguments.of("empty string", Schema.create(Schema.Type.STRING), ""),
+        Arguments.of("empty bytes", Schema.create(Schema.Type.BYTES), ByteBuffer.wrap(new byte[0])),
+        Arguments.of("bytes with every byte value", Schema.create(Schema.Type.BYTES), allBytes()),
+        Arguments.of(
+            "multi-type union float branch",
+            Schema.createUnion(
+                Schema.create(Schema.Type.NULL),
+                Schema.create(Schema.Type.FLOAT),
+                Schema.create(Schema.Type.DOUBLE)),
+            0.1f),
+        Arguments.of(
+            "nullable decimal",
+            Schema.createUnion(Schema.create(Schema.Type.NULL), decimalBytes),
+            unscaled("-1.50")),
+        Arguments.of(
+            "zero decimal with scale",
+            LogicalTypes.decimal(10, 10).addToSchema(Schema.create(Schema.Type.BYTES)),
+            unscaled("0E-10")),
+        Arguments.of(
+            "decimal rendered in scientific notation",
+            LogicalTypes.decimal(10, 9).addToSchema(Schema.create(Schema.Type.BYTES)),
+            unscaled("0.000000012")),
+        Arguments.of(
+            "nullable enum",
+            Schema.createUnion(Schema.create(Schema.Type.NULL), color),
+            new GenericData.EnumSymbol(color, "RED")),
+        Arguments.of(
+            "nullable fixed",
+            Schema.createUnion(Schema.create(Schema.Type.NULL), fixed4),
+            new GenericData.Fixed(fixed4, new byte[] {-128, 0, 1, 2})),
+        Arguments.of(
+            "array of record unions",
+            Schema.createArray(Schema.createUnion(Schema.create(Schema.Type.NULL), cat, dog)),
+            Arrays.asList(catValue, null, dogValue)),
+        Arguments.of(
+            "map of record unions",
+            Schema.createMap(Schema.createUnion(cat, dog)),
+            Collections.singletonMap("pet", catValue)),
+        Arguments.of(
+            "map of bytes",
+            Schema.createMap(Schema.create(Schema.Type.BYTES)),
+            Collections.singletonMap(
+                "k", ByteBuffer.wrap(new byte[] {0, 10, (byte) 0x80, (byte) 0xe9}))));
+  }
+
+  /**
+   * Decimals with scale 0 render without a fraction in Avro's JSON, so KC v3 stored them as exact
+   * JSON integers rather than doubles.
+   */
+  /** {@code RECORD_CONTENT} captured verbatim from the KC v3.5.7 {@code SnowflakeAvroConverter}. */
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("kc3GoldenRecords")
+  void recordContentEqualsCapturedKc3Output(String name, GenericRecord record, String kc3)
+      throws Exception {
+    assertEquals(
+        kc3,
+        recordContentJson(converter(Collections.emptyMap()), serializer.serialize(TOPIC, record)));
+  }
+
+  static Stream<Arguments> kc3GoldenRecords() {
+    Schema multi =
+        Schema.createUnion(
+            Schema.create(Schema.Type.NULL),
+            Schema.create(Schema.Type.STRING),
+            Schema.create(Schema.Type.INT));
+    Schema fixed4 = Schema.createFixed("F4", null, "t", 4);
+    Schema cust =
+        SchemaBuilder.record("Cust")
+            .namespace("t")
+            .fields()
+            .name("email")
+            .type(multi)
+            .noDefault()
+            .endRecord();
+    Schema example =
+        SchemaBuilder.record("Example")
+            .namespace("t")
+            .fields()
+            .name("amt")
+            .type(LogicalTypes.decimal(10, 2).addToSchema(Schema.create(Schema.Type.BYTES)))
+            .noDefault()
+            .name("b")
+            .type(Schema.create(Schema.Type.BYTES))
+            .noDefault()
+            .name("cust")
+            .type(cust)
+            .noDefault()
+            .name("d")
+            .type(LogicalTypes.date().addToSchema(Schema.create(Schema.Type.INT)))
+            .noDefault()
+            .name("f")
+            .type(fixed4)
+            .noDefault()
+            .name("id")
+            .type(Schema.create(Schema.Type.STRING))
+            .noDefault()
+            .name("tags")
+            .type(Schema.createArray(multi))
+            .noDefault()
+            .name("tm")
+            .type(LogicalTypes.timeMillis().addToSchema(Schema.create(Schema.Type.INT)))
+            .noDefault()
+            .name("ts")
+            .type(LogicalTypes.timestampMillis().addToSchema(Schema.create(Schema.Type.LONG)))
+            .noDefault()
+            .name("v")
+            .type(multi)
+            .noDefault()
+            .endRecord();
+    GenericRecord custValue = new GenericData.Record(cust);
+    custValue.put("email", "a@b.c");
+    GenericRecord exampleValue = new GenericData.Record(example);
+    exampleValue.put("amt", unscaled("12345.67"));
+    exampleValue.put("b", ByteBuffer.wrap("hiÿ".getBytes(StandardCharsets.ISO_8859_1)));
+    exampleValue.put("cust", custValue);
+    exampleValue.put("d", 19737);
+    exampleValue.put("f", new GenericData.Fixed(fixed4, new byte[] {1, -1, 0, 127}));
+    exampleValue.put("id", "a");
+    exampleValue.put("tags", Arrays.asList("x", 5, null));
+    exampleValue.put("tm", 37_800_000);
+    exampleValue.put("ts", 1_705_312_800_000L);
+    exampleValue.put("v", "m");
+
+    Schema decimal10 = LogicalTypes.decimal(10, 0).addToSchema(Schema.create(Schema.Type.BYTES));
+    Schema decimal38 = LogicalTypes.decimal(38, 0).addToSchema(Schema.create(Schema.Type.BYTES));
+    Schema floatSchema = Schema.create(Schema.Type.FLOAT);
+    Schema doubleSchema = Schema.create(Schema.Type.DOUBLE);
+    return Stream.of(
+        Arguments.of(
+            "PR description example row",
+            exampleValue,
+            "{\"amt\":12345.67,\"b\":\"hiÿ\",\"cust\":{\"email\":\"a@b.c\"},\"d\":19737,"
+                + "\"f\":[1,-1,0,127],\"id\":\"a\",\"tags\":[\"x\",5,null],\"tm\":37800000,"
+                + "\"ts\":1705312800000,\"v\":\"m\"}"),
+        Arguments.of("float 0.1", row(floatSchema, 0.1f), "{\"v\":0.1}"),
+        Arguments.of("float NaN", row(floatSchema, Float.NaN), "{\"v\":\"NaN\"}"),
+        Arguments.of(
+            "float negative infinity",
+            row(floatSchema, Float.NEGATIVE_INFINITY),
+            "{\"v\":\"-Infinity\"}"),
+        Arguments.of("float negative zero", row(floatSchema, -0.0f), "{\"v\":-0.0}"),
+        Arguments.of("double negative zero", row(doubleSchema, -0.0), "{\"v\":-0.0}"),
+        Arguments.of("double 1e20", row(doubleSchema, 1e20), "{\"v\":1.0E20}"),
+        Arguments.of(
+            "zero decimal with scale",
+            row(
+                LogicalTypes.decimal(10, 10).addToSchema(Schema.create(Schema.Type.BYTES)),
+                unscaled("0E-10")),
+            "{\"v\":0.0}"),
+        Arguments.of("decimal(10, 0)", row(decimal10, unscaled("12345")), "{\"v\":12345}"),
+        Arguments.of(
+            "decimal(38, 0)",
+            row(decimal38, unscaled("12345678901234567890123456789012345678")),
+            "{\"v\":12345678901234567890123456789012345678}"));
+  }
+
+  @Test
+  void readerSchemaOutputEqualsCapturedKc3Output() throws Exception {
+    Schema writer =
+        SchemaBuilder.record("Event")
+            .namespace("t")
+            .fields()
+            .requiredString("id")
+            .requiredString("dropped")
+            .requiredInt("count")
+            .requiredInt("ratio")
+            .endRecord();
+    GenericRecord record = new GenericData.Record(writer);
+    record.put("id", "e1");
+    record.put("dropped", "gone");
+    record.put("count", 3);
+    record.put("ratio", 2);
+
+    assertEquals(
+        "{\"id\":\"e1\",\"count\":3,\"ratio\":2.0,\"source\":\"legacy\"}",
+        recordContentJson(
+            converter(
+                Collections.singletonMap(
+                    V3SnowpipeAvroConverter.READER_SCHEMA_CONFIG, EVENT_READER)),
+            serializer.serialize(TOPIC, record)));
+  }
+
+  @Test
+  void headersOverloadMatchesKc3WithAndWithoutReaderSchema() throws Exception {
+    Schema writer =
+        SchemaBuilder.record("Event")
+            .namespace("t")
+            .fields()
+            .requiredString("id")
+            .requiredString("dropped")
+            .requiredInt("count")
+            .requiredInt("ratio")
+            .endRecord();
+    GenericRecord record = new GenericData.Record(writer);
+    record.put("id", "e1");
+    record.put("dropped", "gone");
+    record.put("count", 3);
+    record.put("ratio", 2);
+    byte[] payload = serializer.serialize(TOPIC, record);
+    RecordHeaders headers = new RecordHeaders();
+    headers.add("h", "x".getBytes(StandardCharsets.UTF_8));
+
+    Map<String, Object> plain = new LinkedHashMap<>();
+    plain.put("id", "e1");
+    plain.put("dropped", "gone");
+    plain.put("count", 3);
+    plain.put("ratio", 2);
+    assertEquals(
+        plain, converter(Collections.emptyMap()).toConnectData(TOPIC, headers, payload).value());
+
+    Map<String, Object> projected = new LinkedHashMap<>();
+    projected.put("id", "e1");
+    projected.put("count", 3L);
+    projected.put("ratio", 2.0);
+    projected.put("source", "legacy");
+    assertEquals(
+        projected,
+        converter(
+                Collections.singletonMap(
+                    V3SnowpipeAvroConverter.READER_SCHEMA_CONFIG, EVENT_READER))
+            .toConnectData(TOPIC, headers, payload)
+            .value());
+    assertSame(
+        SchemaAndValue.NULL, converter(Collections.emptyMap()).toConnectData(TOPIC, headers, null));
+  }
+
+  @Test
+  void reconfiguringWithANewReaderSchemaTakesEffect() throws Exception {
+    Schema writer =
+        SchemaBuilder.record("Event")
+            .namespace("t")
+            .fields()
+            .requiredString("id")
+            .requiredString("dropped")
+            .requiredInt("count")
+            .requiredInt("ratio")
+            .endRecord();
+    GenericRecord record = new GenericData.Record(writer);
+    record.put("id", "e1");
+    record.put("dropped", "gone");
+    record.put("count", 3);
+    record.put("ratio", 2);
+    byte[] payload = serializer.serialize(TOPIC, record);
+    String idOnly =
+        "{\"type\":\"record\",\"name\":\"Event\",\"namespace\":\"t\",\"fields\":["
+            + "{\"name\":\"id\",\"type\":\"string\"}]}";
+    V3SnowpipeAvroConverter converter = new V3SnowpipeAvroConverter(registry);
+    Map<String, Object> config = registryConfig();
+    config.put(V3SnowpipeAvroConverter.READER_SCHEMA_CONFIG, EVENT_READER);
+    converter.configure(config, false);
+
+    config.put(V3SnowpipeAvroConverter.READER_SCHEMA_CONFIG, idOnly);
+    converter.configure(config, false);
+    assertEquals(
+        Collections.singletonMap("id", "e1"), converter.toConnectData(TOPIC, payload).value());
+
+    converter.configure(registryConfig(), false);
+    assertEquals(4, ((Map<?, ?>) converter.toConnectData(TOPIC, payload).value()).size());
+  }
+
+  @Test
+  void nonStringReaderSchemaFailsAtConfigure() {
+    Map<String, Object> config = registryConfig();
+    config.put(
+        V3SnowpipeAvroConverter.READER_SCHEMA_CONFIG, new Schema.Parser().parse(EVENT_READER));
+    assertThrows(
+        ConfigException.class,
+        () -> new V3SnowpipeAvroConverter(registry).configure(config, false));
+  }
+
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("settingsThatMustBeFalse")
+  void anyTrueSpellingOfAForcedSettingIsRejected(String name) {
+    for (Object on : Arrays.asList(Boolean.TRUE, "TRUE", " true ", "True", "yes")) {
+      Map<String, Object> config = registryConfig();
+      config.put(name, on);
+      assertThrows(
+          ConfigException.class,
+          () -> new V3SnowpipeAvroConverter(registry).configure(config, false),
+          "accepted " + name + "=" + on);
+    }
+    for (Object off : Arrays.asList(Boolean.FALSE, "false", "FALSE", " false ")) {
+      Map<String, Object> config = registryConfig();
+      config.put(name, off);
+      new V3SnowpipeAvroConverter(registry).configure(config, false);
+    }
+  }
+
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("failuresThatNameTheTopic")
+  void failuresNameTheTopic(
+      String name, String readerSchema, Function<KafkaAvroSerializer, byte[]> payloadFactory) {
+    byte[] payload = payloadFactory.apply(serializer);
+    Map<String, String> config =
+        readerSchema == null
+            ? Collections.emptyMap()
+            : Collections.singletonMap(V3SnowpipeAvroConverter.READER_SCHEMA_CONFIG, readerSchema);
+    V3SnowpipeAvroConverter converter = converter(config);
+    DataException withoutHeaders =
+        assertThrows(DataException.class, () -> converter.toConnectData(ORDERS, payload));
+    assertTrue(withoutHeaders.getMessage().contains(ORDERS), withoutHeaders.getMessage());
+    DataException withHeaders =
+        assertThrows(
+            DataException.class,
+            () -> converter.toConnectData(ORDERS, new RecordHeaders(), payload));
+    assertTrue(withHeaders.getMessage().contains(ORDERS), withHeaders.getMessage());
+  }
+
+  static Stream<Arguments> failuresThatNameTheTopic() {
+    Schema decimal = LogicalTypes.decimal(10, 2).addToSchema(Schema.create(Schema.Type.BYTES));
+    Schema schema =
+        SchemaBuilder.record("Row")
+            .namespace("t")
+            .fields()
+            .name("v")
+            .type(decimal)
+            .noDefault()
+            .endRecord();
+    GenericRecord emptyDecimal = new GenericData.Record(schema);
+    emptyDecimal.put("v", ByteBuffer.wrap(new byte[0]));
+    Schema event =
+        SchemaBuilder.record("Event").namespace("t").fields().requiredString("id").endRecord();
+    GenericRecord eventValue = new GenericData.Record(event);
+    eventValue.put("id", "e1");
+    String unresolvable =
+        "{\"type\":\"record\",\"name\":\"Event\",\"namespace\":\"t\",\"fields\":["
+            + "{\"name\":\"id\",\"type\":\"string\"},{\"name\":\"required\",\"type\":\"int\"}]}";
+    return Stream.of(
+        Arguments.of(
+            "not framed",
+            null,
+            (Function<KafkaAvroSerializer, byte[]>)
+                s -> "{\"a\":1}".getBytes(StandardCharsets.UTF_8)),
+        Arguments.of(
+            "unknown schema id",
+            null,
+            (Function<KafkaAvroSerializer, byte[]>) s -> new byte[] {0, 0, 0, 0x7f, 0x7f, 2, 'x'}),
+        Arguments.of(
+            "not a record",
+            null,
+            (Function<KafkaAvroSerializer, byte[]>) s -> s.serialize(ORDERS, "s")),
+        Arguments.of(
+            "unmappable value",
+            null,
+            (Function<KafkaAvroSerializer, byte[]>) s -> s.serialize(ORDERS, emptyDecimal)),
+        Arguments.of(
+            "reader schema can't be resolved",
+            unresolvable,
+            (Function<KafkaAvroSerializer, byte[]>) s -> s.serialize(ORDERS, eventValue)));
+  }
+
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("moreNonRecordValues")
+  void moreNonRecordValuesAreRejected(String name, Schema schema, Object datum) throws Exception {
+    byte[] payload = framed(schema, datum);
+    assertThrows(
+        DataException.class, () -> converter(Collections.emptyMap()).toConnectData(TOPIC, payload));
+  }
+
+  static Stream<Arguments> moreNonRecordValues() {
+    Schema fixed4 = Schema.createFixed("F4", null, "t", 4);
+    Schema color = Schema.createEnum("Color", null, "t", Arrays.asList("RED", "GREEN"));
+    return Stream.of(
+        Arguments.of("boolean", Schema.create(Schema.Type.BOOLEAN), true),
+        Arguments.of("double", Schema.create(Schema.Type.DOUBLE), 1.5),
+        Arguments.of(
+            "array", Schema.createArray(Schema.create(Schema.Type.INT)), Arrays.asList(1, 2)),
+        Arguments.of(
+            "map",
+            Schema.createMap(Schema.create(Schema.Type.INT)),
+            Collections.singletonMap("a", 1)),
+        Arguments.of("enum", color, new GenericData.EnumSymbol(color, "RED")),
+        Arguments.of("fixed", fixed4, new GenericData.Fixed(fixed4, new byte[4])));
+  }
+
+  @Test
+  void topLevelNullAvroValueIsATombstone() throws Exception {
+    byte[] payload = framed(Schema.create(Schema.Type.NULL), null);
+    assertSame(
+        SchemaAndValue.NULL, converter(Collections.emptyMap()).toConnectData(TOPIC, payload));
+  }
+
+  @Test
+  void oneConverterServesSeveralTopics() throws Exception {
+    Schema a = SchemaBuilder.record("A").namespace("t").fields().requiredInt("x").endRecord();
+    Schema b = SchemaBuilder.record("B").namespace("t").fields().requiredString("y").endRecord();
+    GenericRecord ra = new GenericData.Record(a);
+    ra.put("x", 1);
+    GenericRecord rb = new GenericData.Record(b);
+    rb.put("y", "z");
+    V3SnowpipeAvroConverter converter = converter(Collections.emptyMap());
+
+    assertEquals(
+        Collections.singletonMap("x", 1),
+        converter.toConnectData("ta", serializer.serialize("ta", ra)).value());
+    assertEquals(
+        Collections.singletonMap("y", "z"),
+        converter.toConnectData("tb", serializer.serialize("tb", rb)).value());
+  }
+
+  @Test
+  void mappingLeavesByteBuffersUnread() {
+    Schema decimal = LogicalTypes.decimal(10, 2).addToSchema(Schema.create(Schema.Type.BYTES));
+    Schema schema =
+        SchemaBuilder.record("Row")
+            .namespace("t")
+            .fields()
+            .requiredBytes("b")
+            .name("d")
+            .type(decimal)
+            .noDefault()
+            .endRecord();
+    GenericRecord record = new GenericData.Record(schema);
+    record.put("b", ByteBuffer.wrap(new byte[] {'h', 'i'}));
+    record.put("d", unscaled("1.25"));
+
+    Map<String, Object> first = new LinkedHashMap<>();
+    V3SnowpipeAvroValueMapper.putFields(schema, record, first);
+    Map<String, Object> second = new LinkedHashMap<>();
+    V3SnowpipeAvroValueMapper.putFields(schema, record, second);
+    assertEquals(first, second);
+    assertEquals(2, ((ByteBuffer) record.get("b")).remaining());
+  }
+
+  private String recordContentJson(V3SnowpipeAvroConverter converter, byte[] payload)
+      throws Exception {
+    SchemaAndValue converted = converter.toConnectData(TOPIC, payload);
+    SinkRecord sinkRecord =
+        new SinkRecord(TOPIC, 0, null, null, converted.schema(), converted.value(), 0);
+    return SDK_MAPPER.writeValueAsString(
+        SnowflakeSinkRecord.from(sinkRecord, new SnowflakeMetadataConfig(), false, false)
+            .getContent()
+            .get(Utils.TABLE_COLUMN_CONTENT));
+  }
+
+  private byte[] framed(Schema schema, Object datum) throws Exception {
+    int id = registry.register(TOPIC + "-value", new AvroSchema(schema));
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    out.write(0);
+    out.write(ByteBuffer.allocate(4).putInt(id).array());
+    BinaryEncoder encoder = EncoderFactory.get().binaryEncoder(out, null);
+    new GenericDatumWriter<Object>(schema).write(datum, encoder);
+    encoder.flush();
+    return out.toByteArray();
+  }
+
+  private static GenericRecord row(Schema fieldSchema, Object value) {
+    Schema schema =
+        SchemaBuilder.record("Row")
+            .namespace("t")
+            .fields()
+            .name("v")
+            .type(fieldSchema)
+            .noDefault()
+            .endRecord();
+    GenericRecord record = new GenericData.Record(schema);
+    record.put("v", value);
+    return record;
+  }
+
+  private static ByteBuffer allBytes() {
+    byte[] bytes = new byte[256];
+    for (int i = 0; i < bytes.length; i++) {
+      bytes[i] = (byte) i;
+    }
+    return ByteBuffer.wrap(bytes);
   }
 
   @Test
@@ -519,15 +1010,6 @@ class V3SnowpipeAvroConverterTest {
             "invalid default",
             "{\"type\":\"record\",\"name\":\"R\",\"fields\":"
                 + "[{\"name\":\"a\",\"type\":\"int\",\"default\":\"x\"}]}"));
-  }
-
-  @Test
-  void readerSchemaThatIsNotStringFailsAtConfigure() {
-    Map<String, Object> config = registryConfig();
-    config.put(V3SnowpipeAvroConverter.READER_SCHEMA_CONFIG, 42);
-    assertThrows(
-        ConfigException.class,
-        () -> new V3SnowpipeAvroConverter(registry).configure(config, false));
   }
 
   @Test
