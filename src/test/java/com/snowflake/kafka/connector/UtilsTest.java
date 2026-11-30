@@ -397,27 +397,48 @@ public class UtilsTest {
 
   @Test
   public void testParseCommaSeparatedKeyValuePairs() {
-    Map<String, String> pairs = Utils.parseCommaSeparatedKeyValuePairs(" k1 : v1 ,k2:v2");
+    Map<String, String> pairs = Utils.parseCommaSeparatedKeyValuePairs("s", " k1 : v1 ,k2:v2");
     assertEquals(Map.of("k1", "v1", "k2", "v2"), pairs);
   }
 
   @Test
-  public void testInvalidCommaSeparatedKeyValuePairsDoesNotLogInput() {
+  public void testInvalidCommaSeparatedKeyValuePairsNamesSettingAndEntry() {
+    String expected = "my.setting: entry 2 of 3 is not in key:value form";
+    assertParseError("a:b,c,d:e", expected);
+    assertParseError("a:b,c:d:e,f:g", expected);
+    assertParseError("a:b,:c,d:e", expected);
+    assertParseError("a:b,c: ,d:e", expected);
+    assertParseError("a:b,,d:e", expected);
+  }
+
+  @Test
+  public void testInvalidCommaSeparatedKeyValuePairsDoesNotExposeInput() {
     Logger logger = Logger.getLogger(Utils.class);
     CapturingLogAppender appender = new CapturingLogAppender();
     logger.addAppender(appender);
     try {
-      String secretInput = "password:hunter2,broken\nFORGED LOG LINE";
-      try {
-        Utils.parseCommaSeparatedKeyValuePairs(secretInput);
-        fail("expected the invalid map to be rejected");
-      } catch (SnowflakeKafkaConnectorException e) {
-        assertEquals(SnowflakeErrors.ERROR_0030.getCode(), e.getCode());
-      }
+      String message = parseErrorMessage("password:hunter2,broken-secret\nFORGED LOG LINE");
+      assertFalse(message.contains("hunter2"));
+      assertFalse(message.contains("broken-secret"));
+      assertFalse(message.contains("FORGED LOG LINE"));
       assertFalse(appender.rendered().contains("hunter2"));
       assertFalse(appender.rendered().contains("FORGED LOG LINE"));
     } finally {
       logger.removeAppender(appender);
     }
+  }
+
+  private static void assertParseError(String input, String expectedMessagePart) {
+    assertTrue(parseErrorMessage(input).contains(expectedMessagePart));
+  }
+
+  private static String parseErrorMessage(String input) {
+    try {
+      Utils.parseCommaSeparatedKeyValuePairs("my.setting", input);
+    } catch (SnowflakeKafkaConnectorException e) {
+      assertEquals(SnowflakeErrors.ERROR_0030.getCode(), e.getCode());
+      return e.getMessage();
+    }
+    return fail("expected the invalid map to be rejected");
   }
 }

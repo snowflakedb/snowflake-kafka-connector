@@ -354,18 +354,28 @@ public class Utils {
   /**
    * Convert a Comma separated key value pairs into a Map
    *
+   * <p>A malformed entry is reported by its position only. The entry text is never put in the
+   * exception because it may hold secrets (for example a JDBC map value) or line breaks that forge
+   * log lines.
+   *
+   * @param settingName name of the connector config the input came from, used in the error
    * @param input Provided in KC config
    * @return Map
+   * @throws SnowflakeKafkaConnectorException (ERROR_0030) if an entry is not {@code key:value}
    */
-  public static Map<String, String> parseCommaSeparatedKeyValuePairs(String input) {
+  public static Map<String, String> parseCommaSeparatedKeyValuePairs(
+      String settingName, String input) {
     Map<String, String> pairs = new HashMap<>();
-    for (String str : input.split(",")) {
-      String[] tt = str.split(":");
+    String[] entries = input.split(",");
+    for (int i = 0; i < entries.length; i++) {
+      String[] tt = entries[i].split(":");
 
       if (tt.length != 2 || tt[0].trim().isEmpty() || tt[1].trim().isEmpty()) {
-        // The input is not logged: it may hold secrets (for example a JDBC map value) or line
-        // breaks that forge log lines.
-        throw SnowflakeErrors.ERROR_0030.getException();
+        throw SnowflakeErrors.ERROR_0030.getException(
+            String.format(
+                "%s: entry %d of %d is not in key:value form (exactly one ':', non-empty key and"
+                    + " value)",
+                settingName, i + 1, entries.length));
       }
       pairs.put(tt[0].trim(), tt[1].trim());
     }

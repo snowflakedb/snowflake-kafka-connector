@@ -173,7 +173,9 @@ public class StreamingClientProperties {
     Map<String, Object> parameterOverrides = new HashMap<>();
     String overrideMap = config.getStreamingClientProviderOverrideMap();
     if (overrideMap != null && !overrideMap.isEmpty()) {
-      Utils.parseCommaSeparatedKeyValuePairs(overrideMap)
+      Utils.parseCommaSeparatedKeyValuePairs(
+              KafkaConnectorConfigParams.SNOWFLAKE_STREAMING_CLIENT_PROVIDER_OVERRIDE_MAP,
+              overrideMap)
           .forEach((key, value) -> parameterOverrides.put(key.toLowerCase(), value));
       // Only the keys are logged. Values may hold secrets, and a key or value containing a line
       // break could otherwise forge log lines.

@@ -22,6 +22,7 @@ import static com.snowflake.kafka.connector.internal.TestUtils.generatePrivateKe
 import static com.snowflake.kafka.connector.internal.TestUtils.getConnectorConfigurationForStreaming;
 import static com.snowflake.kafka.connector.internal.streaming.StreamingClientProperties.STREAMING_CLIENT_V2_PREFIX_NAME;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.snowflake.kafka.connector.CapturingLogAppender;
 import com.snowflake.kafka.connector.Constants.KafkaConnectorConfigParams;
@@ -241,6 +242,26 @@ public class StreamingClientPropertiesTest {
 
     // THEN
     assertThat(resultProperties.parameterOverrides).isEqualTo(expectedParameterOverrides);
+  }
+
+  @Test
+  void invalidOverrideMapErrorNamesTheOverrideMapSetting() {
+    Map<String, String> connectorConfig =
+        SnowflakeSinkConnectorConfigBuilder.streamingConfig().build();
+    connectorConfig.put(Utils.TASK_ID, "0");
+    connectorConfig.put(
+        KafkaConnectorConfigParams.SNOWFLAKE_PRIVATE_KEY,
+        Base64.getEncoder().encodeToString(generatePrivateKey().getEncoded()));
+    connectorConfig.put(
+        SNOWFLAKE_STREAMING_CLIENT_PROVIDER_OVERRIDE_MAP, "EXAMPLE_PARAM1:1,secret-no-colon");
+    SinkTaskConfig config = SinkTaskConfig.from(connectorConfig);
+
+    assertThatThrownBy(() -> StreamingClientProperties.from(config))
+        .isInstanceOf(SnowflakeKafkaConnectorException.class)
+        .hasMessageContaining(
+            "snowflake.streaming.client.provider.override.map: entry 2 of 2 is not in key:value"
+                + " form")
+        .hasMessageNotContaining("secret-no-colon");
   }
 
   @Test

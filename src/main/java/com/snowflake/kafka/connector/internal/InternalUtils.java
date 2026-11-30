@@ -2,6 +2,7 @@ package com.snowflake.kafka.connector.internal;
 
 import static org.apache.commons.lang3.StringUtils.isBlank;
 
+import com.snowflake.kafka.connector.Constants.KafkaConnectorConfigParams;
 import com.snowflake.kafka.connector.Utils;
 import com.snowflake.kafka.connector.config.AuthenticatorType;
 import com.snowflake.kafka.connector.config.ProxyConfig;
@@ -272,7 +273,9 @@ public class InternalUtils {
       return new Properties();
     }
     Properties properties = new Properties();
-    properties.putAll(Utils.parseCommaSeparatedKeyValuePairs(config.getJdbcMap()));
+    properties.putAll(
+        Utils.parseCommaSeparatedKeyValuePairs(
+            KafkaConnectorConfigParams.SNOWFLAKE_JDBC_MAP, config.getJdbcMap()));
     return properties;
   }
 
