@@ -85,6 +85,9 @@ public class SnowflakeTelemetryServiceTest {
     connectorConfig.put(
         KafkaConnectorConfigParams.SNOWFLAKE_OAUTH_REFRESH_TOKEN, "test-refresh-token");
     connectorConfig.put(KafkaConnectorConfigParams.SNOWFLAKE_JDBC_MAP, "password=should-not-leak");
+    connectorConfig.put(
+        KafkaConnectorConfigParams.SNOWFLAKE_STREAMING_CLIENT_PROVIDER_OVERRIDE_MAP,
+        "max_client_lag:should-not-leak");
     connectorConfig.put("ssl.keystore.password", "should-not-leak");
     SnowflakeTelemetryService snowflakeTelemetryService =
         createSnowflakeTelemetryService(connectorConfig);
@@ -144,6 +147,7 @@ public class SnowflakeTelemetryServiceTest {
             KafkaConnectorConfigParams.SNOWFLAKE_OAUTH_CLIENT_SECRET,
             KafkaConnectorConfigParams.SNOWFLAKE_OAUTH_REFRESH_TOKEN,
             KafkaConnectorConfigParams.SNOWFLAKE_JDBC_MAP,
+            KafkaConnectorConfigParams.SNOWFLAKE_STREAMING_CLIENT_PROVIDER_OVERRIDE_MAP,
             "ssl.keystore.password");
     for (String key : allowedKeys) {
       assertTrue(dataNode.has(key), () -> "expected allowlisted key to be copied through: " + key);

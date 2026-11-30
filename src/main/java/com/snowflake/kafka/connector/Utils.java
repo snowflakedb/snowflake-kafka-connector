@@ -363,15 +363,50 @@ public class Utils {
       String[] tt = str.split(":");
 
       if (tt.length != 2 || tt[0].trim().isEmpty() || tt[1].trim().isEmpty()) {
-        LOGGER.error(
-            "Invalid {} config format: {}",
-            KafkaConnectorConfigParams.SNOWFLAKE_STREAMING_CLIENT_PROVIDER_OVERRIDE_MAP,
-            input);
+        // The input is not logged: it may hold secrets (for example a JDBC map value) or line
+        // breaks that forge log lines.
         throw SnowflakeErrors.ERROR_0030.getException();
       }
       pairs.put(tt[0].trim(), tt[1].trim());
     }
     return pairs;
+  }
+
+  /**
+   * Makes a user-supplied string safe to write to a single log line. Line breaks, carriage returns
+   * and tabs become {@code \n}, {@code \r} and {@code \t}, other control characters become a hex
+   * escape, and a backslash is doubled so an escaped character cannot be confused with a literal
+   * backslash followed by a letter.
+   */
+  public static String escapeControlCharacters(String value) {
+    if (value == null) {
+      return null;
+    }
+    StringBuilder sb = new StringBuilder(value.length());
+    for (int i = 0; i < value.length(); i++) {
+      char c = value.charAt(i);
+      switch (c) {
+        case '\\':
+          sb.append("\\\\");
+          break;
+        case '\n':
+          sb.append("\\n");
+          break;
+        case '\r':
+          sb.append("\\r");
+          break;
+        case '\t':
+          sb.append("\\t");
+          break;
+        default:
+          if (Character.isISOControl(c)) {
+            sb.append(String.format("\\u%04x", (int) c));
+          } else {
+            sb.append(c);
+          }
+      }
+    }
+    return sb.toString();
   }
 
   static final String[] loginPropList = {
@@ -444,7 +479,8 @@ public class Utils {
 
   public static String formatString(String format, Object... vars) {
     for (int i = 0; i < vars.length; i++) {
-      format = format.replaceFirst("\\{}", Objects.toString(vars[i]).replaceAll("\\$", "\\\\\\$"));
+      // quoteReplacement keeps both '$' and '\\' in the argument literal.
+      format = format.replaceFirst("\\{}", Matcher.quoteReplacement(Objects.toString(vars[i])));
     }
     return format;
   }

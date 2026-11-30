@@ -10,9 +10,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.snowflake.kafka.connector.Constants.KafkaConnectorConfigParams;
 import com.snowflake.kafka.connector.internal.SnowflakeErrors;
+import com.snowflake.kafka.connector.internal.SnowflakeKafkaConnectorException;
 import com.snowflake.kafka.connector.internal.TestUtils;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import org.apache.log4j.AppenderSkeleton;
+import org.apache.log4j.Logger;
+import org.apache.log4j.spi.LoggingEvent;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.contrib.java.lang.system.EnvironmentVariables;
@@ -374,5 +379,68 @@ public class UtilsTest {
   public void validateIcebergCreateTableOptions_rejectsMarkersInsideQuotedString() {
     assertTrue(icebergOptionsRejection("COMMENT='see http://x'").endsWith("found '//'"));
     assertTrue(icebergOptionsRejection("COMMENT='a -- b'").endsWith("found '--'"));
+  }
+
+  @Test
+  public void testEscapeControlCharacters() {
+    assertEquals("plain_key-1", Utils.escapeControlCharacters("plain_key-1"));
+    assertEquals("a\\nb\\rc\\td", Utils.escapeControlCharacters("a\nb\rc\td"));
+    assertEquals("a\\u001bb\\u0000c", Utils.escapeControlCharacters("a\u001bb\u0000c"));
+    // A real line break and a literal backslash followed by 'n' must stay distinguishable.
+    assertEquals("a\\\\nb", Utils.escapeControlCharacters("a\\nb"));
+    assertEquals("a\\\\b", Utils.escapeControlCharacters("a\\b"));
+    assertNull(Utils.escapeControlCharacters(null));
+  }
+
+  @Test
+  public void testFormatStringKeepsBackslashesAndDollarsInArguments() {
+    assertEquals("a \\u000a b $1", Utils.formatString("a {} b {}", "\\u000a", "$1"));
+  }
+
+  @Test
+  public void testParseCommaSeparatedKeyValuePairs() {
+    Map<String, String> pairs = Utils.parseCommaSeparatedKeyValuePairs(" k1 : v1 ,k2:v2");
+    assertEquals(Map.of("k1", "v1", "k2", "v2"), pairs);
+  }
+
+  @Test
+  public void testInvalidCommaSeparatedKeyValuePairsDoesNotLogInput() {
+    Logger logger = Logger.getLogger(Utils.class);
+    CapturingAppender appender = new CapturingAppender();
+    logger.addAppender(appender);
+    try {
+      String secretInput = "password:hunter2,broken\nFORGED LOG LINE";
+      try {
+        Utils.parseCommaSeparatedKeyValuePairs(secretInput);
+        fail("expected the invalid map to be rejected");
+      } catch (SnowflakeKafkaConnectorException e) {
+        assertEquals(SnowflakeErrors.ERROR_0030.getCode(), e.getCode());
+      }
+      assertFalse(appender.rendered().contains("hunter2"));
+      assertFalse(appender.rendered().contains("FORGED LOG LINE"));
+    } finally {
+      logger.removeAppender(appender);
+    }
+  }
+
+  private static class CapturingAppender extends AppenderSkeleton {
+    private final StringBuilder out = new StringBuilder();
+
+    @Override
+    protected void append(LoggingEvent event) {
+      out.append(event.getRenderedMessage()).append('\n');
+    }
+
+    @Override
+    public void close() {}
+
+    @Override
+    public boolean requiresLayout() {
+      return false;
+    }
+
+    String rendered() {
+      return out.toString();
+    }
   }
 }

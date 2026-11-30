@@ -34,6 +34,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
+import java.util.stream.Collectors;
 
 /**
  * Object to convert and store properties for {@code
@@ -174,7 +175,14 @@ public class StreamingClientProperties {
     if (overrideMap != null && !overrideMap.isEmpty()) {
       Utils.parseCommaSeparatedKeyValuePairs(overrideMap)
           .forEach((key, value) -> parameterOverrides.put(key.toLowerCase(), value));
-      LOGGER.info("Streaming Client config overrides: {}", parameterOverrides);
+      // Only the keys are logged. Values may hold secrets, and a key or value containing a line
+      // break could otherwise forge log lines.
+      LOGGER.info(
+          "Streaming Client config override keys: {}",
+          parameterOverrides.keySet().stream()
+              .map(Utils::escapeControlCharacters)
+              .sorted()
+              .collect(Collectors.toList()));
     }
 
     return new StreamingClientProperties(clientProperties, clientNamePrefix, parameterOverrides);

@@ -240,6 +240,69 @@ public class StreamingClientPropertiesTest {
   }
 
   @Test
+  void overrideMapValuesAreNotLoggedAndKeysCannotForgeLogLines() {
+    // GIVEN
+    org.apache.log4j.Logger logger =
+        org.apache.log4j.Logger.getLogger(StreamingClientProperties.class);
+    java.util.List<String> messages = new java.util.ArrayList<>();
+    org.apache.log4j.AppenderSkeleton appender =
+        new org.apache.log4j.AppenderSkeleton() {
+          @Override
+          protected void append(org.apache.log4j.spi.LoggingEvent event) {
+            messages.add(event.getRenderedMessage());
+          }
+
+          @Override
+          public void close() {}
+
+          @Override
+          public boolean requiresLayout() {
+            return false;
+          }
+        };
+    org.apache.log4j.Level previousLevel = logger.getLevel();
+    logger.addAppender(appender);
+    logger.setLevel(org.apache.log4j.Level.INFO);
+
+    Map<String, String> connectorConfig =
+        SnowflakeSinkConnectorConfigBuilder.streamingConfig().build();
+    connectorConfig.put(Utils.TASK_ID, "0");
+    connectorConfig.put(
+        KafkaConnectorConfigParams.SNOWFLAKE_PRIVATE_KEY,
+        Base64.getEncoder().encodeToString(generatePrivateKey().getEncoded()));
+    connectorConfig.put(
+        SNOWFLAKE_STREAMING_CLIENT_PROVIDER_OVERRIDE_MAP,
+        "key_b:secret-value,key_a:other-secret,bad\nINFO forged:1");
+
+    try {
+      // WHEN
+      StreamingClientProperties result =
+          StreamingClientProperties.from(SinkTaskConfig.from(connectorConfig));
+
+      // THEN the values still reach the SDK
+      assertThat(result.parameterOverrides)
+          .containsEntry("key_a", "other-secret")
+          .containsEntry("key_b", "secret-value");
+
+      // but only the sorted, escaped keys are logged, on a single line
+      String logged =
+          messages.stream()
+              .filter(m -> m.contains("override keys"))
+              .findFirst()
+              .orElseThrow(() -> new AssertionError("override keys were not logged"));
+      assertThat(logged)
+          .endsWith("[bad\\ninfo forged, key_a, key_b]")
+          .doesNotContain("secret-value")
+          .doesNotContain("other-secret")
+          .doesNotContain("\n");
+      assertThat(messages).noneMatch(m -> m.contains("secret-value") || m.contains("other-secret"));
+    } finally {
+      logger.removeAppender(appender);
+      logger.setLevel(previousLevel);
+    }
+  }
+
+  @Test
   void explicitStreamingClientPropertiesTakePrecedenceOverOverrideMap_SingleBufferEnabled() {
     // GIVEN
     Map<String, String> connectorConfig =
