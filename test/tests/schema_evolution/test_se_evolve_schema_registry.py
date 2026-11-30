@@ -215,7 +215,7 @@ def test_avro_type_mapping(
     wait_for_rows: Callable,
     create_custom_connector: Callable,
 ):
-    """Avro primitives, containers, and logical types get their mapped column types."""
+    """Avro primitives, containers, and logical types get their mapped column types and values."""
     table, connector = _start_avro(
         driver, create_table, create_custom_connector, "evolve_schema_sr_types"
     )
@@ -282,6 +282,45 @@ def test_avro_type_mapping(
         "L_TS_MICROS": "NUMBER(19,0)",
         "L_FIXED": "BINARY(16)",
     }
+
+    # Rows 0 and 1 cover both branches of P_UNION.
+    rows = table.select(
+        '"ID", "P_INT", "P_LONG", "P_FLOAT", "P_DOUBLE", "P_ENUM", "P_ARRAY", "P_MAP", '
+        '"P_UNION", "P_UUID", "L_DECIMAL", "L_DATE", "L_TIME", "L_TS_MILLIS", '
+        '"L_TS_MICROS", "L_FIXED"',
+        'WHERE "ID" < 2 ORDER BY "ID"',
+    )
+    for row in rows:
+        for column in ("P_ARRAY", "P_MAP", "P_UNION"):
+            row[column] = json.loads(row[column])
+        row["L_FIXED"] = bytes(row["L_FIXED"])
+    assert rows == [
+        {
+            "ID": i,
+            "P_INT": 1,
+            "P_LONG": 2,
+            "P_FLOAT": 1.5,
+            "P_DOUBLE": 2.5,
+            "P_ENUM": "RED",
+            "P_ARRAY": [1, 2],
+            "P_MAP": {"k": 1},
+            # The AvroConverter turns a union with more than one non-null branch into a struct
+            # with a field per branch, so the VARIANT holds an object, with or without
+            # evolve-schema.
+            "P_UNION": {"int": None, "string": "u"}
+            if i % 2
+            else {"int": 3, "string": None},
+            "P_UUID": str(uuid.UUID(int=i)),
+            "L_DECIMAL": decimal.Decimal("12.34"),
+            "L_DATE": now.date(),
+            "L_TIME": datetime.time(1, 2, 3),
+            "L_TS_MILLIS": now.replace(tzinfo=None),
+            # The plain int64 the AvroConverter passes: microseconds since the epoch.
+            "L_TS_MICROS": int(now.timestamp()) * 1_000_000,
+            "L_FIXED": bytes(16),
+        }
+        for i in range(2)
+    ]
 
 
 class _TcpForwarder:
