@@ -405,6 +405,7 @@ public class UtilsTest {
   public void testInvalidCommaSeparatedKeyValuePairsNamesSettingAndEntry() {
     String expected = "my.setting: entry 2 of 3 is not in key:value form";
     assertParseError("a:b,c,d:e", expected);
+    assertParseError("a:b,c,d:e", "Expected comma-separated pairs such as k1:v1,k2:v2");
     assertParseError("a:b,c:d:e,f:g", expected);
     assertParseError("a:b,:c,d:e", expected);
     assertParseError("a:b,c: ,d:e", expected);

@@ -373,8 +373,9 @@ public class Utils {
       if (tt.length != 2 || tt[0].trim().isEmpty() || tt[1].trim().isEmpty()) {
         throw SnowflakeErrors.ERROR_0030.getException(
             String.format(
-                "%s: entry %d of %d is not in key:value form (exactly one ':', non-empty key and"
-                    + " value)",
+                "%s: entry %d of %d is not in key:value form. Expected comma-separated pairs such"
+                    + " as k1:v1,k2:v2 with exactly one ':' per entry and a non-empty key and"
+                    + " value",
                 settingName, i + 1, entries.length));
       }
       pairs.put(tt[0].trim(), tt[1].trim());
