@@ -259,8 +259,8 @@ public class StreamingClientPropertiesTest {
     assertThatThrownBy(() -> StreamingClientProperties.from(config))
         .isInstanceOf(SnowflakeKafkaConnectorException.class)
         .hasMessageContaining(
-            "snowflake.streaming.client.provider.override.map: entry 2 of 2 is not in key:value"
-                + " form")
+            "snowflake.streaming.client.provider.override.map: entry 2 (of 2, split on ',') is not"
+                + " in key:value form")
         .hasMessageNotContaining("secret-no-colon");
   }
 

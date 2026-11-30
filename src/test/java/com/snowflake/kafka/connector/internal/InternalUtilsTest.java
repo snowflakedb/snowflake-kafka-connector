@@ -324,7 +324,7 @@ public class InternalUtilsTest {
             SnowflakeKafkaConnectorException.class,
             () -> InternalUtils.parseJdbcPropertiesMap(config));
 
-    assertTrue(e.getMessage().contains("snowflake.jdbc.map: entry 2 of 2"));
+    assertTrue(e.getMessage().contains("snowflake.jdbc.map: entry 2 (of 2, split on ',')"));
     assertFalse(e.getMessage().contains("password-without-colon"));
   }
 
