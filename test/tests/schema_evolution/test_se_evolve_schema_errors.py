@@ -9,6 +9,7 @@ import time
 from typing import Callable
 
 import pytest
+import requests
 from snowflake.connector.errors import ProgrammingError
 
 from lib.driver import KafkaDriver
@@ -300,6 +301,84 @@ def test_retries_run_out_then_redelivered(
     wait_for_rows(table.name, 10, connector_name=connector.name)
     assert column_types(table)["SMALL"] == "NUMBER(5,0)"
     assert table.select_scalar('count(DISTINCT "ID")') == 10
+
+
+def _connector_action(driver: KafkaDriver, connector_name: str, action: str):
+    """Pauses or resumes the connector through the Kafka Connect REST API."""
+    url = f"http://{driver.kafkaConnectAddress}/connectors/{connector_name}/{action}"
+    response = requests.put(url, timeout=30)
+    assert response.ok, f"{action} failed: {response.status_code} {response.text}"
+    time.sleep(5)
+
+
+def _consumer_group_members(driver: KafkaDriver, connector_name: str) -> set:
+    """Member IDs of the connector's consumer group.
+
+    A consumer that misses max.poll.interval.ms leaves the group and rejoins with a new ID.
+    """
+    group = f"connect-{connector_name}"
+    futures = driver.adminClient.describe_consumer_groups([group])
+    return {member.member_id for member in futures[group].result().members}
+
+
+@pytest.mark.fault_injection
+def test_outage_with_several_partitions_per_task(
+    driver: KafkaDriver,
+    create_table: Callable,
+    wait_for_rows: Callable,
+    mitmproxy,
+    create_custom_connector: Callable,
+):
+    """During an outage, one task's partitions with a new schema don't each block on a call.
+
+    Each call runs out of the SDK's retries after about 90 seconds. With max.poll.interval.ms at
+    150 seconds, two calls in one put() would push the consumer out of its group. After the first
+    runs out, calls pause, so the other partitions' records are redelivered without one. Once the
+    fault clears, every record lands once.
+    """
+    mitmproxy = require(mitmproxy, "--with-mitmproxy")
+    name = "evolve_schema_outage_partitions"
+    partitions = 3
+    table, connector = start(
+        driver,
+        create_table,
+        create_custom_connector,
+        name,
+        partitions=partitions,
+        **{"tasks.max": "1", "consumer.override.max.poll.interval.ms": "150000"},
+        **MITMPROXY_OVERRIDE,
+    )
+    for p in range(partitions):
+        send(driver, table.name, SCHEMA, [{"ID": p, "SMALL": 1}], partition=p)
+    wait_for_rows(table.name, partitions, connector_name=connector.name)
+    members = _consumer_group_members(driver, connector.name)
+
+    with injected_fault(mitmproxy, name, 503, ERR_UNAVAILABLE):
+        # Paused while sending, so the first poll after resuming returns every partition's record
+        # and one put() sees them all.
+        _connector_action(driver, connector.name, "pause")
+        for p in range(partitions):
+            send(
+                driver,
+                table.name,
+                WITH_TINY,
+                [{"ID": partitions + p, "SMALL": 1, "TINY": 1}],
+                partition=p,
+            )
+        _connector_action(driver, connector.name, "resume")
+        # Long enough for two calls to run out of retries, back to back.
+        time.sleep(2 * SDK_RETRY_BUDGET_S + 30)
+        assert _consumer_group_members(driver, connector.name) == members, (
+            "The task's consumer left its group during the outage"
+        )
+        assert not driver.get_failed_tasks(connector.name)
+        assert table.select_scalar("count(*)") == partitions, (
+            "Appended before evolve-schema succeeded"
+        )
+
+    wait_for_rows(table.name, 2 * partitions, connector_name=connector.name)
+    assert column_types(table)["TINY"] == "NUMBER(3,0)"
+    assert table.select_scalar('count(DISTINCT "ID")') == 2 * partitions
 
 
 def test_old_and_new_connectors_side_by_side(
