@@ -1035,8 +1035,8 @@ class V3SnowpipeAvroConverterTest {
     byte[] tooDeep =
         serializer.serialize(TOPIC, chain(node, V3SnowpipeAvroValueMapper.MAX_DEPTH + 1));
     DataException e =
-        assertThrows(DataException.class, () -> converter.toConnectData(TOPIC, tooDeep));
-    assertTrue(e.getMessage().contains(TOPIC));
+        assertThrows(DataException.class, () -> converter.toConnectData(ORDERS, tooDeep));
+    assertTrue(e.getMessage().contains(ORDERS), e.getMessage());
   }
 
   private static GenericRecord chain(Schema node, int depth) {
