@@ -51,6 +51,7 @@ import org.apache.kafka.connect.errors.DataException;
 import org.apache.kafka.connect.sink.SinkRecord;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -81,6 +82,12 @@ class V3SnowpipeAvroConverterTest {
           .enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
           .enable(DeserializationFeature.USE_BIG_INTEGER_FOR_INTS)
           .build();
+
+  // Deep enough for MAX_DEPTH levels of nesting on any platform's default thread stack size.
+  private static final long LARGE_STACK_BYTES = 64L << 20;
+
+  // Overflows within about 70 levels of nesting, far below MAX_DEPTH, even after JIT compilation.
+  private static final long SMALL_STACK_BYTES = 192L << 10;
 
   private MockSchemaRegistryClient registry;
   private KafkaAvroSerializer serializer;
@@ -1013,30 +1020,81 @@ class V3SnowpipeAvroConverterTest {
   }
 
   @Test
-  void valuesNestedTooDeepForTheSdkFailWithDataException() throws Exception {
-    Schema node =
-        SchemaBuilder.record("Node")
-            .namespace("t")
-            .fields()
-            .name("next")
-            .type()
-            .unionOf()
-            .nullType()
-            .and()
-            .type("t.Node")
-            .endUnion()
-            .nullDefault()
-            .endRecord();
+  void valuesNestedTooDeepForTheSdkFailWithDataException() throws Throwable {
+    onStack(
+        LARGE_STACK_BYTES,
+        () -> {
+          Schema node = nodeSchema();
+          V3SnowpipeAvroConverter converter = converter(Collections.emptyMap());
+
+          byte[] deepest =
+              serializer.serialize(TOPIC, chain(node, V3SnowpipeAvroValueMapper.MAX_DEPTH));
+          assertRecordContentMatchesKc3(converter, deepest, null);
+
+          byte[] tooDeep =
+              serializer.serialize(TOPIC, chain(node, V3SnowpipeAvroValueMapper.MAX_DEPTH + 1));
+          DataException e =
+              assertThrows(DataException.class, () -> converter.toConnectData(ORDERS, tooDeep));
+          assertTrue(e.getMessage().contains(ORDERS), e.getMessage());
+        });
+  }
+
+  @Test
+  void valuesTooDeepForTheThreadStackFailWithDataException() throws Throwable {
     V3SnowpipeAvroConverter converter = converter(Collections.emptyMap());
+    byte[][] deep = new byte[1][];
+    onStack(
+        LARGE_STACK_BYTES,
+        () ->
+            deep[0] =
+                serializer.serialize(
+                    TOPIC, chain(nodeSchema(), V3SnowpipeAvroValueMapper.MAX_DEPTH - 1)));
 
-    byte[] deepest = serializer.serialize(TOPIC, chain(node, V3SnowpipeAvroValueMapper.MAX_DEPTH));
-    assertRecordContentMatchesKc3(converter, deepest, null);
+    onStack(
+        SMALL_STACK_BYTES,
+        () -> {
+          DataException e =
+              assertThrows(DataException.class, () -> converter.toConnectData(ORDERS, deep[0]));
+          assertTrue(e.getMessage().contains(ORDERS), e.getMessage());
+          assertTrue(e.getCause() instanceof StackOverflowError, String.valueOf(e.getCause()));
+        });
+  }
 
-    byte[] tooDeep =
-        serializer.serialize(TOPIC, chain(node, V3SnowpipeAvroValueMapper.MAX_DEPTH + 1));
-    DataException e =
-        assertThrows(DataException.class, () -> converter.toConnectData(ORDERS, tooDeep));
-    assertTrue(e.getMessage().contains(ORDERS), e.getMessage());
+  /** Runs {@code body} on a thread with a {@code stackBytes} stack and rethrows its failure. */
+  private static void onStack(long stackBytes, Executable body) throws Throwable {
+    Throwable[] failure = new Throwable[1];
+    Thread thread =
+        new Thread(
+            null,
+            () -> {
+              try {
+                body.execute();
+              } catch (Throwable t) {
+                failure[0] = t;
+              }
+            },
+            "stack-" + stackBytes,
+            stackBytes);
+    thread.start();
+    thread.join();
+    if (failure[0] != null) {
+      throw failure[0];
+    }
+  }
+
+  private static Schema nodeSchema() {
+    return SchemaBuilder.record("Node")
+        .namespace("t")
+        .fields()
+        .name("next")
+        .type()
+        .unionOf()
+        .nullType()
+        .and()
+        .type("t.Node")
+        .endUnion()
+        .nullDefault()
+        .endRecord();
   }
 
   private static GenericRecord chain(Schema node, int depth) {

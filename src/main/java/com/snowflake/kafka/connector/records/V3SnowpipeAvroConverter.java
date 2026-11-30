@@ -106,7 +106,8 @@ public final class V3SnowpipeAvroConverter implements Converter, Closeable {
    * unknown schema ids, Schema Registry failures, data that isn't an Avro record, records that
    * can't be resolved to the reader schema, values that can't be mapped, and values nested more
    * than {@value V3SnowpipeAvroValueMapper#MAX_DEPTH} records, arrays, or maps deep throw {@link
-   * DataException}.
+   * DataException}. So do values nested deeper than the calling thread's stack can decode or map,
+   * which on a small stack can be fewer than {@value V3SnowpipeAvroValueMapper#MAX_DEPTH} levels.
    */
   @Override
   public SchemaAndValue toConnectData(String topic, byte[] value) {
@@ -134,7 +135,7 @@ public final class V3SnowpipeAvroConverter implements Converter, Closeable {
                 ? deserializer.deserialize(topic, value, readerSchema)
                 : deserializer.deserialize(topic, headers, value, readerSchema);
       }
-    } catch (RuntimeException e) {
+    } catch (RuntimeException | StackOverflowError e) {
       throw new DataException("Failed to deserialize Avro data for topic " + topic, e);
     }
     if (datum == null) {
@@ -148,7 +149,7 @@ public final class V3SnowpipeAvroConverter implements Converter, Closeable {
     V3SnowpipeAvroRecord converted = new V3SnowpipeAvroRecord(schemaId(value));
     try {
       V3SnowpipeAvroValueMapper.putFields(record.getSchema(), record, converted);
-    } catch (RuntimeException e) {
+    } catch (RuntimeException | StackOverflowError e) {
       throw new DataException("Failed to convert Avro record for topic " + topic, e);
     }
     return new SchemaAndValue(null, converted);
