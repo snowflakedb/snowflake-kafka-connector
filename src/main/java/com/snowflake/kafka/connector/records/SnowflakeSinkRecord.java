@@ -29,6 +29,8 @@ public final class SnowflakeSinkRecord {
   static final String KEY = "key";
   static final String CONNECTOR_PUSH_TIME = "SnowflakeConnectorPushTime";
   static final String HEADERS = "headers";
+  static final String SCHEMA_ID = "schema_id";
+  static final String KEY_SCHEMA_ID = "key_schema_id";
 
   // The managed-Iceberg metadata schema declares BOTH timestamp fields. A Kafka record carries
   // exactly one timestamp type per topic, so at most one of the two is ever populated for a given
@@ -266,6 +268,13 @@ public final class SnowflakeSinkRecord {
       metadata.put(CONNECTOR_PUSH_TIME, connectorPushTime.toEpochMilli());
     }
 
+    if (record.value() instanceof V3SnowpipeAvroRecord) {
+      metadata.put(SCHEMA_ID, ((V3SnowpipeAvroRecord) record.value()).schemaId());
+    }
+    if (record.key() instanceof V3SnowpipeAvroRecord) {
+      metadata.put(KEY_SCHEMA_ID, ((V3SnowpipeAvroRecord) record.key()).schemaId());
+    }
+
     return metadata;
   }
 
@@ -356,11 +365,13 @@ public final class SnowflakeSinkRecord {
    * <p>This method:
    *
    * <ol>
-   *   <li>Throws {@link IllegalStateException} if it encounters a field outside the Iceberg schema.
-   *       {@code buildMetadata} only ever emits schema fields, so this never fires in normal
-   *       operation — it fires only if KC metadata emission and the Iceberg schema drift apart (a
-   *       new field added on one side but not the other), which we want to surface loudly rather
-   *       than silently drop.
+   *   <li>Drops {@code schema_id} and {@code key_schema_id}, which only {@link
+   *       V3SnowpipeAvroConverter} records carry.
+   *   <li>Throws {@link IllegalStateException} if it encounters any other field outside the Iceberg
+   *       schema. {@code buildMetadata} only ever emits schema fields, so this never fires in
+   *       normal operation — it fires only if KC metadata emission and the Iceberg schema drift
+   *       apart (a new field added on one side but not the other), which we want to surface loudly
+   *       rather than silently drop.
    *   <li>Coerces the {@code key} field to {@code String}: the schema declares {@code key STRING},
    *       but non-String-keyed topics (e.g. INT-keyed) yield a non-String key value.
    *   <li>Pads every absent-able field with {@code null}: a Kafka record carries exactly one
@@ -377,6 +388,11 @@ public final class SnowflakeSinkRecord {
     Map<String, Object> conformed = new HashMap<>();
     for (Map.Entry<String, Object> entry : metadata.entrySet()) {
       String field = entry.getKey();
+      // Kafka Connector v3 compatibility fields from V3SnowpipeAvroConverter. Kafka Connector v3
+      // never wrote to Iceberg tables, and the Iceberg schema has no column for them.
+      if (SCHEMA_ID.equals(field) || KEY_SCHEMA_ID.equals(field)) {
+        continue;
+      }
       if (!ICEBERG_METADATA_FIELD_SET.contains(field)) {
         throw new IllegalStateException(
             "Unexpected metadata field '"

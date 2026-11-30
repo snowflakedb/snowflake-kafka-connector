@@ -16,6 +16,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.snowflake.kafka.connector.Utils;
+import io.confluent.kafka.schemaregistry.avro.AvroSchema;
 import io.confluent.kafka.schemaregistry.client.MockSchemaRegistryClient;
 import io.confluent.kafka.schemaregistry.client.SchemaRegistryClient;
 import io.confluent.kafka.schemaregistry.testutil.MockSchemaRegistry;
@@ -28,6 +29,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.stream.Stream;
@@ -144,6 +146,8 @@ class V3SnowpipeAvroConverterTest {
     Schema decimal38 = LogicalTypes.decimal(38, 10).addToSchema(Schema.create(Schema.Type.BYTES));
     Schema decimalFixed =
         LogicalTypes.decimal(9, 3).addToSchema(Schema.createFixed("D8", null, "t", 8));
+    Schema integerDecimalFixed =
+        LogicalTypes.decimal(18, 0).addToSchema(Schema.createFixed("I8", null, "t", 8));
 
     GenericRecord catValue = new GenericData.Record(cat);
     catValue.put("name", "Tom");
@@ -207,6 +211,28 @@ class V3SnowpipeAvroConverterTest {
             "decimal on fixed",
             decimalFixed,
             new GenericData.Fixed(decimalFixed, fixedUnscaled("-123456.789", 8))),
+        Arguments.of("decimal without scale", integerDecimal(10), unscaled("12345")),
+        Arguments.of(
+            "decimal without scale at long max",
+            integerDecimal(19),
+            unscaled(String.valueOf(Long.MAX_VALUE))),
+        Arguments.of(
+            "decimal without scale past long min",
+            integerDecimal(20),
+            unscaled("-9223372036854775809")),
+        Arguments.of(
+            "38-digit decimal without scale",
+            integerDecimal(38),
+            unscaled("12345678901234567890123456789012345678")),
+        Arguments.of(
+            "decimal without scale on fixed",
+            integerDecimalFixed,
+            new GenericData.Fixed(integerDecimalFixed, fixedUnscaled("-42", 8))),
+        Arguments.of(
+            "decimal rendered with an exponent",
+            LogicalTypes.decimal(12, 10).addToSchema(Schema.create(Schema.Type.BYTES)),
+            unscaled("0.0000000001")),
+        Arguments.of("decimal zero with scale", decimalBytes, unscaled("0.00")),
         Arguments.of(
             "date", LogicalTypes.date().addToSchema(Schema.create(Schema.Type.INT)), 19737),
         Arguments.of(
@@ -531,6 +557,78 @@ class V3SnowpipeAvroConverterTest {
     expectedKey.put("k", "id1");
     expectedKey.put("u", 3);
     assertEquals(expectedKey, metadata.get("key"));
+    assertEquals(
+        registry.getId(TOPIC + "-key", new AvroSchema(keySchema)), metadata.get("key_schema_id"));
+    assertNull(metadata.get("schema_id"));
+  }
+
+  @Test
+  void writerSchemaIdIsStoredInMetadataLikeKc3() throws Exception {
+    Schema writer =
+        SchemaBuilder.record("Event")
+            .namespace("t")
+            .fields()
+            .requiredString("id")
+            .requiredString("dropped")
+            .endRecord();
+    String readerJson =
+        "{\"type\":\"record\",\"name\":\"Event\",\"namespace\":\"t\",\"fields\":["
+            + "{\"name\":\"id\",\"type\":\"string\"}]}";
+    GenericRecord record = new GenericData.Record(writer);
+    record.put("id", "e1");
+    record.put("dropped", "gone");
+    byte[] payload = serializer.serialize(TOPIC, record);
+    V3SnowpipeAvroConverter converter =
+        converter(
+            Collections.singletonMap(V3SnowpipeAvroConverter.READER_SCHEMA_CONFIG, readerJson));
+
+    SchemaAndValue converted = converter.toConnectData(TOPIC, payload);
+    SinkRecord sinkRecord =
+        new SinkRecord(TOPIC, 0, null, "plain key", converted.schema(), converted.value(), 0);
+    Map<String, Object> metadata =
+        SnowflakeSinkRecord.from(sinkRecord, new SnowflakeMetadataConfig(), false, false)
+            .getMetadata();
+
+    assertEquals(
+        registry.getId(TOPIC + "-value", new AvroSchema(writer)), metadata.get("schema_id"));
+    assertNull(metadata.get("key_schema_id"));
+  }
+
+  @Test
+  void schemaIdsAreDroppedForIcebergMetadata() throws Exception {
+    Schema schema =
+        SchemaBuilder.record("Row").namespace("t").fields().requiredString("v").endRecord();
+    GenericRecord record = new GenericData.Record(schema);
+    record.put("v", "x");
+    SchemaAndValue converted =
+        converter(Collections.emptyMap()).toConnectData(TOPIC, serializer.serialize(TOPIC, record));
+    KafkaAvroSerializer keySerializer = new KafkaAvroSerializer(registry);
+    keySerializer.configure(registryConfig(), true);
+    V3SnowpipeAvroConverter keyConverter = new V3SnowpipeAvroConverter(registry);
+    keyConverter.configure(registryConfig(), true);
+    SchemaAndValue convertedKey =
+        keyConverter.toConnectData(TOPIC, keySerializer.serialize(TOPIC, record));
+    SinkRecord sinkRecord =
+        new SinkRecord(
+            TOPIC,
+            0,
+            convertedKey.schema(),
+            convertedKey.value(),
+            converted.schema(),
+            converted.value(),
+            0);
+    SnowflakeSinkRecord snowflakeRecord =
+        SnowflakeSinkRecord.from(sinkRecord, new SnowflakeMetadataConfig(), false, false);
+    assertTrue(snowflakeRecord.getMetadata().containsKey("schema_id"));
+    assertTrue(snowflakeRecord.getMetadata().containsKey("key_schema_id"));
+
+    @SuppressWarnings("unchecked")
+    Map<String, Object> icebergMetadata =
+        (Map<String, Object>)
+            snowflakeRecord.getContentWithMetadata(true, true).get(Utils.TABLE_COLUMN_METADATA);
+
+    assertEquals(
+        new HashSet<>(SnowflakeSinkRecord.ICEBERG_METADATA_FIELDS), icebergMetadata.keySet());
   }
 
   /**
@@ -569,6 +667,10 @@ class V3SnowpipeAvroConverterTest {
     config.put(
         AbstractKafkaSchemaSerDeConfig.SCHEMA_REGISTRY_URL_CONFIG, "mock://v3-snowpipe-avro");
     return config;
+  }
+
+  private static Schema integerDecimal(int precision) {
+    return LogicalTypes.decimal(precision, 0).addToSchema(Schema.create(Schema.Type.BYTES));
   }
 
   private static ByteBuffer unscaled(String decimal) {

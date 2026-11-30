@@ -3,6 +3,7 @@ package com.snowflake.kafka.connector.records;
 import com.snowflake.kafka.connector.internal.KCLogger;
 import com.snowflake.kafka.connector.internal.SnowflakeErrors;
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
@@ -165,6 +166,12 @@ public final class KafkaRecordConverter {
       }
       throw SnowflakeErrors.ERROR_5015.getException(
           "Conversion error: null value for field that is required and has no default value");
+    }
+
+    // Connect has no schema type for BigInteger. V3SnowpipeAvroConverter produces one for an Avro
+    // decimal without a scale that doesn't fit in a long.
+    if (schema == null && value instanceof BigInteger) {
+      return value;
     }
 
     final Schema.Type schemaType = getSchemaType(schema, value);

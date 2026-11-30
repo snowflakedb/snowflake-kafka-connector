@@ -5,6 +5,7 @@ import io.confluent.kafka.serializers.AbstractKafkaSchemaSerDeConfig;
 import io.confluent.kafka.serializers.KafkaAvroDeserializer;
 import io.confluent.kafka.serializers.KafkaAvroDeserializerConfig;
 import java.io.Closeable;
+import java.nio.ByteBuffer;
 import java.util.HashMap;
 import java.util.Map;
 import org.apache.avro.Schema;
@@ -21,7 +22,9 @@ import org.apache.kafka.connect.storage.Converter;
  * value in the JSON shape the Kafka Connector v3 {@code SnowflakeAvroConverter} wrote to {@code
  * RECORD_CONTENT} in Snowpipe mode. Only Avro records are accepted. Records are returned without a
  * Connect schema, so they are stored as a single {@code RECORD_CONTENT} document and require {@code
- * snowflake.enable.schematization=false}.
+ * snowflake.enable.schematization=false}. As in Kafka Connector v3, the writer schema id is stored
+ * in {@code RECORD_METADATA} as {@code schema_id}, or {@code key_schema_id} when used as the {@code
+ * key.converter}.
  *
  * <p>Supports the optional {@value #READER_SCHEMA_CONFIG} property: an Avro schema that every
  * record is resolved to (projection, defaults, aliases, and type promotion) before conversion.
@@ -120,12 +123,18 @@ public final class V3SnowpipeAvroConverter implements Converter, Closeable {
           "Expected an Avro record for topic " + topic + " but got " + datum.getClass().getName());
     }
     GenericRecord record = (GenericRecord) datum;
+    V3SnowpipeAvroRecord converted = new V3SnowpipeAvroRecord(schemaId(value));
     try {
-      return new SchemaAndValue(
-          null, V3SnowpipeAvroValueMapper.toValue(record.getSchema(), record));
+      V3SnowpipeAvroValueMapper.putFields(record.getSchema(), record, converted);
     } catch (RuntimeException e) {
       throw new DataException("Failed to convert Avro record for topic " + topic, e);
     }
+    return new SchemaAndValue(null, converted);
+  }
+
+  /** The writer schema id in a Confluent-framed payload the deserializer has accepted. */
+  private static int schemaId(byte[] value) {
+    return ByteBuffer.wrap(value, 1, Integer.BYTES).getInt();
   }
 
   /** Always throws: this converter only reads records. */

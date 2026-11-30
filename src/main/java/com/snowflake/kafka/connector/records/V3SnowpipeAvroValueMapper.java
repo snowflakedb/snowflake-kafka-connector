@@ -31,8 +31,8 @@ final class V3SnowpipeAvroValueMapper {
    *   <li>unions resolve to the active branch value, without a branch wrapper
    *   <li>logical date, time, and timestamp types stay as their raw Avro {@code int} or {@code
    *       long}
-   *   <li>decimals become a {@code double}, matching the precision of the JSON number Avro's
-   *       rendering was parsed into
+   *   <li>decimals with a scale become a {@code double} and decimals without one an exact integer,
+   *       matching the JSON number Avro's rendering was parsed into
    *   <li>plain {@code bytes} become an ISO-8859-1 string and plain {@code fixed} a list of signed
    *       byte values
    *   <li>non-finite floating-point values become {@code "NaN"}, {@code "Infinity"}, or {@code
@@ -74,11 +74,19 @@ final class V3SnowpipeAvroValueMapper {
     }
   }
 
+  /**
+   * Maps each field of {@code record}, written with record {@code schema}, as {@link #toValue} does
+   * and puts it into {@code into}.
+   */
+  static void putFields(Schema schema, GenericRecord record, Map<String, Object> into) {
+    for (Schema.Field field : schema.getFields()) {
+      into.put(field.name(), toValue(field.schema(), record.get(field.pos())));
+    }
+  }
+
   private static Map<String, Object> mapRecord(GenericRecord record, Schema schema) {
     Map<String, Object> result = new LinkedHashMap<>();
-    for (Schema.Field field : schema.getFields()) {
-      result.put(field.name(), toValue(field.schema(), record.get(field.pos())));
-    }
+    putFields(schema, record, result);
     return result;
   }
 
@@ -104,7 +112,7 @@ final class V3SnowpipeAvroValueMapper {
     if (logicalType instanceof LogicalTypes.Decimal) {
       byte[] bytes = new byte[buffer.remaining()];
       buffer.get(bytes);
-      return toDouble(bytes, (LogicalTypes.Decimal) logicalType);
+      return toNumber(bytes, (LogicalTypes.Decimal) logicalType);
     }
     return StandardCharsets.ISO_8859_1.decode(buffer).toString();
   }
@@ -112,7 +120,7 @@ final class V3SnowpipeAvroValueMapper {
   private static Object mapFixed(GenericData.Fixed datum, Schema schema) {
     LogicalType logicalType = schema.getLogicalType();
     if (logicalType instanceof LogicalTypes.Decimal) {
-      return toDouble(datum.bytes(), (LogicalTypes.Decimal) logicalType);
+      return toNumber(datum.bytes(), (LogicalTypes.Decimal) logicalType);
     }
     List<Integer> bytes = new ArrayList<>(datum.bytes().length);
     for (byte value : datum.bytes()) {
@@ -121,7 +129,11 @@ final class V3SnowpipeAvroValueMapper {
     return bytes;
   }
 
-  private static double toDouble(byte[] unscaled, LogicalTypes.Decimal decimal) {
-    return new BigDecimal(new BigInteger(unscaled), decimal.getScale()).doubleValue();
+  private static Number toNumber(byte[] unscaled, LogicalTypes.Decimal decimal) {
+    BigInteger unscaledValue = new BigInteger(unscaled);
+    if (decimal.getScale() == 0) {
+      return unscaledValue.bitLength() < Long.SIZE ? unscaledValue.longValue() : unscaledValue;
+    }
+    return new BigDecimal(unscaledValue, decimal.getScale()).doubleValue();
   }
 }
