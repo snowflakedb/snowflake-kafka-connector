@@ -78,6 +78,36 @@ class DefaultStreamingConfigValidatorTest {
   }
 
   @Test
+  void testV3SnowpipeAvroConverterAllowed_WhenSchematizationDisabled() {
+    Map<String, String> config = validConfig();
+    config.put("value.converter", "com.snowflake.kafka.connector.records.V3SnowpipeAvroConverter");
+    config.put("snowflake.enable.schematization", "false");
+
+    ImmutableMap<String, String> result = validator.validate(config);
+
+    assertTrue(
+        result.isEmpty(),
+        "V3SnowpipeAvroConverter should be allowed when schematization is disabled");
+  }
+
+  @Test
+  void testV3SnowpipeAvroConverterBlocked_WhenSchematizationEnabledOrDefault() {
+    Map<String, String> enabled = validConfig();
+    enabled.put("value.converter", "com.snowflake.kafka.connector.records.V3SnowpipeAvroConverter");
+    enabled.put("snowflake.enable.schematization", "true");
+    Map<String, String> defaulted = validConfig();
+    defaulted.put(
+        "value.converter", " com.snowflake.kafka.connector.records.V3SnowpipeAvroConverter ");
+
+    assertFalse(
+        validator.validate(enabled).isEmpty(),
+        "V3SnowpipeAvroConverter should be blocked when schematization is enabled");
+    assertFalse(
+        validator.validate(defaulted).isEmpty(),
+        "V3SnowpipeAvroConverter should be blocked when schematization defaults to true");
+  }
+
+  @Test
   void testJsonConverterAllowed_WhenSchematizationEnabled() {
     Map<String, String> config = validConfig();
     config.put("value.converter", "org.apache.kafka.connect.json.JsonConverter");

@@ -22,6 +22,10 @@ import org.apache.avro.generic.GenericRecord;
  */
 final class V3SnowpipeAvroValueMapper {
 
+  // The Snowpipe Streaming SDK can't write a row nested more than 1000 levels deep, and that fails
+  // the task rather than the record. The row object takes one of those levels.
+  static final int MAX_DEPTH = 999;
+
   private V3SnowpipeAvroValueMapper() {}
 
   /**
@@ -39,7 +43,7 @@ final class V3SnowpipeAvroValueMapper {
    *       "-Infinity"}
    * </ul>
    */
-  static Object toValue(Schema schema, Object datum) {
+  private static Object toValue(Schema schema, Object datum, int depth) {
     if (datum == null) {
       return null;
     }
@@ -49,11 +53,11 @@ final class V3SnowpipeAvroValueMapper {
             : schema;
     switch (effective.getType()) {
       case RECORD:
-        return mapRecord((GenericRecord) datum, effective);
+        return mapRecord((GenericRecord) datum, effective, nested(depth));
       case ARRAY:
-        return mapArray((Collection<?>) datum, effective);
+        return mapArray((Collection<?>) datum, effective, nested(depth));
       case MAP:
-        return mapMap((Map<?, ?>) datum, effective);
+        return mapMap((Map<?, ?>) datum, effective, nested(depth));
       case BYTES:
         return mapBytes((ByteBuffer) datum, effective);
       case FIXED:
@@ -79,29 +83,43 @@ final class V3SnowpipeAvroValueMapper {
    * and puts it into {@code into}.
    */
   static void putFields(Schema schema, GenericRecord record, Map<String, Object> into) {
+    putFields(schema, record, into, 1);
+  }
+
+  private static void putFields(
+      Schema schema, GenericRecord record, Map<String, Object> into, int depth) {
     for (Schema.Field field : schema.getFields()) {
-      into.put(field.name(), toValue(field.schema(), record.get(field.pos())));
+      into.put(field.name(), toValue(field.schema(), record.get(field.pos()), depth));
     }
   }
 
-  private static Map<String, Object> mapRecord(GenericRecord record, Schema schema) {
+  private static int nested(int depth) {
+    if (depth >= MAX_DEPTH) {
+      throw new IllegalArgumentException(
+          "Avro value is nested more than " + MAX_DEPTH + " records, arrays, or maps deep");
+    }
+    return depth + 1;
+  }
+
+  private static Map<String, Object> mapRecord(GenericRecord record, Schema schema, int depth) {
     Map<String, Object> result = new LinkedHashMap<>();
-    putFields(schema, record, result);
+    putFields(schema, record, result, depth);
     return result;
   }
 
-  private static List<Object> mapArray(Collection<?> array, Schema schema) {
+  private static List<Object> mapArray(Collection<?> array, Schema schema, int depth) {
     List<Object> result = new ArrayList<>(array.size());
     for (Object element : array) {
-      result.add(toValue(schema.getElementType(), element));
+      result.add(toValue(schema.getElementType(), element, depth));
     }
     return result;
   }
 
-  private static Map<String, Object> mapMap(Map<?, ?> map, Schema schema) {
+  private static Map<String, Object> mapMap(Map<?, ?> map, Schema schema, int depth) {
     Map<String, Object> result = new LinkedHashMap<>();
     for (Map.Entry<?, ?> entry : map.entrySet()) {
-      result.put(entry.getKey().toString(), toValue(schema.getValueType(), entry.getValue()));
+      result.put(
+          entry.getKey().toString(), toValue(schema.getValueType(), entry.getValue(), depth));
     }
     return result;
   }

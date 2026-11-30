@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -487,7 +488,105 @@ class V3SnowpipeAvroConverterTest {
   static Stream<Arguments> settingsThatMustBeFalse() {
     return Stream.of(
         Arguments.of(KafkaAvroDeserializerConfig.SPECIFIC_AVRO_READER_CONFIG),
-        Arguments.of(KafkaAvroDeserializerConfig.AVRO_USE_LOGICAL_TYPE_CONVERTERS_CONFIG));
+        Arguments.of(KafkaAvroDeserializerConfig.AVRO_USE_LOGICAL_TYPE_CONVERTERS_CONFIG),
+        Arguments.of(AbstractKafkaSchemaSerDeConfig.SCHEMA_REFLECTION_CONFIG),
+        Arguments.of(AbstractKafkaSchemaSerDeConfig.USE_LATEST_VERSION));
+  }
+
+  @Test
+  void readingWithLatestSchemaMetadataIsRejected() {
+    Map<String, Object> config = registryConfig();
+    config.put(AbstractKafkaSchemaSerDeConfig.USE_LATEST_WITH_METADATA, "app=v2");
+    assertThrows(
+        ConfigException.class,
+        () -> new V3SnowpipeAvroConverter(registry).configure(config, false));
+  }
+
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("unusableReaderSchemas")
+  void unusableReaderSchemaFailsAtConfigure(String name, String readerSchema) {
+    Map<String, Object> config = registryConfig();
+    config.put(V3SnowpipeAvroConverter.READER_SCHEMA_CONFIG, readerSchema);
+    assertThrows(
+        ConfigException.class,
+        () -> new V3SnowpipeAvroConverter(registry).configure(config, false));
+  }
+
+  static Stream<Arguments> unusableReaderSchemas() {
+    return Stream.of(
+        Arguments.of("not a record", "\"string\""),
+        Arguments.of(
+            "invalid default",
+            "{\"type\":\"record\",\"name\":\"R\",\"fields\":"
+                + "[{\"name\":\"a\",\"type\":\"int\",\"default\":\"x\"}]}"));
+  }
+
+  @Test
+  void readerSchemaThatIsNotStringFailsAtConfigure() {
+    Map<String, Object> config = registryConfig();
+    config.put(V3SnowpipeAvroConverter.READER_SCHEMA_CONFIG, 42);
+    assertThrows(
+        ConfigException.class,
+        () -> new V3SnowpipeAvroConverter(registry).configure(config, false));
+  }
+
+  @Test
+  void valuesNestedTooDeepForTheSdkFailWithDataException() throws Exception {
+    Schema node =
+        SchemaBuilder.record("Node")
+            .namespace("t")
+            .fields()
+            .name("next")
+            .type()
+            .unionOf()
+            .nullType()
+            .and()
+            .type("t.Node")
+            .endUnion()
+            .nullDefault()
+            .endRecord();
+    V3SnowpipeAvroConverter converter = converter(Collections.emptyMap());
+
+    byte[] deepest = serializer.serialize(TOPIC, chain(node, V3SnowpipeAvroValueMapper.MAX_DEPTH));
+    assertRecordContentMatchesKc3(converter, deepest, null);
+
+    byte[] tooDeep =
+        serializer.serialize(TOPIC, chain(node, V3SnowpipeAvroValueMapper.MAX_DEPTH + 1));
+    DataException e =
+        assertThrows(DataException.class, () -> converter.toConnectData(TOPIC, tooDeep));
+    assertTrue(e.getMessage().contains(TOPIC));
+  }
+
+  private static GenericRecord chain(Schema node, int depth) {
+    GenericRecord head = null;
+    for (int i = 0; i < depth; i++) {
+      GenericRecord next = new GenericData.Record(node);
+      next.put("next", head);
+      head = next;
+    }
+    return head;
+  }
+
+  @Test
+  void convertingBeforeConfigureFails() {
+    assertThrows(
+        IllegalStateException.class,
+        () -> new V3SnowpipeAvroConverter(registry).toConnectData(TOPIC, new byte[] {0}));
+  }
+
+  @Test
+  void failedReconfigureKeepsThePreviousConfiguration() throws Exception {
+    SchemaRegistryClient client = spy(registry);
+    V3SnowpipeAvroConverter converter = new V3SnowpipeAvroConverter(client);
+    converter.configure(registryConfig(), false);
+    assertThrows(ConfigException.class, () -> converter.configure(new HashMap<>(), false));
+    verify(client, never()).close();
+
+    Schema schema =
+        SchemaBuilder.record("Row").namespace("t").fields().requiredString("v").endRecord();
+    GenericRecord record = new GenericData.Record(schema);
+    record.put("v", "still works");
+    assertRecordContentMatchesKc3(converter, serializer.serialize(TOPIC, record), null);
   }
 
   @Test

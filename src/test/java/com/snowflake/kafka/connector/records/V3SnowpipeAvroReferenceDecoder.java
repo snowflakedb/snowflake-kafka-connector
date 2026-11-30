@@ -39,6 +39,9 @@ final class V3SnowpipeAvroReferenceDecoder {
 
     GenericData genericData = new GenericData();
     genericData.addLogicalTypeConversion(new Conversions.DecimalConversion());
+    // KC v3 shipped Avro 1.11, whose fast reader was off by default and orders map keys
+    // differently.
+    genericData.setFastReaderEnabled(false);
     GenericDatumReader<GenericRecord> reader =
         new GenericDatumReader<>(
             writerSchema, readerSchema == null ? writerSchema : readerSchema, genericData);

@@ -8,8 +8,8 @@ import java.io.Closeable;
 import java.nio.ByteBuffer;
 import java.util.HashMap;
 import java.util.Map;
+import org.apache.avro.AvroRuntimeException;
 import org.apache.avro.Schema;
-import org.apache.avro.SchemaParseException;
 import org.apache.avro.generic.GenericRecord;
 import org.apache.kafka.common.config.ConfigException;
 import org.apache.kafka.common.header.Headers;
@@ -27,9 +27,15 @@ import org.apache.kafka.connect.storage.Converter;
  * key.converter}.
  *
  * <p>Supports the optional {@value #READER_SCHEMA_CONFIG} property: an Avro schema that every
- * record is resolved to (projection, defaults, aliases, and type promotion) before conversion.
- * Schema Registry connection, authentication, and TLS settings are the standard Confluent
- * deserializer properties.
+ * record is resolved to (projection, defaults, aliases, and type promotion) before conversion. The
+ * reader schema carries no Data Contracts rules, so with it set the writer schema's rules, such as
+ * field encryption, don't run. Schema Registry connection, authentication, and TLS settings are the
+ * standard Confluent deserializer properties.
+ *
+ * <p>Every record that can't be converted, including one that fails because Schema Registry is
+ * unreachable or rejects the credentials, throws {@link DataException}. Kafka Connect then fails
+ * the task or, with {@code errors.tolerance=all}, skips the record or sends it to the dead letter
+ * queue, without applying {@code errors.retry.timeout}.
  */
 public final class V3SnowpipeAvroConverter implements Converter, Closeable {
 
@@ -56,17 +62,29 @@ public final class V3SnowpipeAvroConverter implements Converter, Closeable {
     Map<String, Object> deserializerConfigs = withDefaults(configs);
     deserializerConfigs.remove(READER_SCHEMA_CONFIG);
     // The value mapper reproduces the KC v3 rendering from generic records whose date, time,
-    // timestamp, and decimal values are still raw Avro values. Specific records or converted
-    // logical values would change that rendering, so these settings can't be turned on.
+    // timestamp, and decimal values are still raw Avro values, read with the writer schema or
+    // reader.schema. Specific or reflect records, converted logical values, or reading with the
+    // latest registered schema would change that rendering, so these settings can't be turned on.
     requireFalse(deserializerConfigs, KafkaAvroDeserializerConfig.SPECIFIC_AVRO_READER_CONFIG);
     requireFalse(
         deserializerConfigs, KafkaAvroDeserializerConfig.AVRO_USE_LOGICAL_TYPE_CONVERTERS_CONFIG);
-    close();
-    this.deserializer =
+    requireFalse(deserializerConfigs, AbstractKafkaSchemaSerDeConfig.SCHEMA_REFLECTION_CONFIG);
+    requireFalse(deserializerConfigs, AbstractKafkaSchemaSerDeConfig.USE_LATEST_VERSION);
+    Object latestWithMetadata =
+        deserializerConfigs.get(AbstractKafkaSchemaSerDeConfig.USE_LATEST_WITH_METADATA);
+    if (latestWithMetadata != null && !latestWithMetadata.toString().trim().isEmpty()) {
+      throw new ConfigException(
+          AbstractKafkaSchemaSerDeConfig.USE_LATEST_WITH_METADATA,
+          latestWithMetadata,
+          "must not be set for this converter");
+    }
+    KafkaAvroDeserializer configured =
         registryOverride == null
             ? new KafkaAvroDeserializer()
             : new KafkaAvroDeserializer(registryOverride);
-    this.deserializer.configure(deserializerConfigs, isKey);
+    configured.configure(deserializerConfigs, isKey);
+    close();
+    this.deserializer = configured;
   }
 
   /**
@@ -86,7 +104,8 @@ public final class V3SnowpipeAvroConverter implements Converter, Closeable {
   /**
    * Converts a Confluent-framed Avro record. A null payload is a tombstone. Malformed payloads,
    * unknown schema ids, Schema Registry failures, data that isn't an Avro record, records that
-   * can't be resolved to the reader schema, and values that can't be mapped throw {@link
+   * can't be resolved to the reader schema, values that can't be mapped, and values nested more
+   * than {@value V3SnowpipeAvroValueMapper#MAX_DEPTH} records, arrays, or maps deep throw {@link
    * DataException}.
    */
   @Override
@@ -96,6 +115,9 @@ public final class V3SnowpipeAvroConverter implements Converter, Closeable {
 
   @Override
   public SchemaAndValue toConnectData(String topic, Headers headers, byte[] value) {
+    if (deserializer == null) {
+      throw new IllegalStateException(getClass().getName() + " is not configured");
+    }
     if (value == null) {
       return SchemaAndValue.NULL;
     }
@@ -169,14 +191,19 @@ public final class V3SnowpipeAvroConverter implements Converter, Closeable {
     if (!(configured instanceof String)) {
       throw new ConfigException(READER_SCHEMA_CONFIG, configured, "must be an Avro schema in JSON");
     }
+    Schema parsed;
     try {
-      return new Schema.Parser().parse((String) configured);
-    } catch (SchemaParseException e) {
+      parsed = new Schema.Parser().parse((String) configured);
+    } catch (AvroRuntimeException e) {
       ConfigException error =
           new ConfigException(
               READER_SCHEMA_CONFIG, configured, "is not a valid Avro schema: " + e.getMessage());
       error.initCause(e);
       throw error;
     }
+    if (parsed.getType() != Schema.Type.RECORD) {
+      throw new ConfigException(READER_SCHEMA_CONFIG, configured, "must be an Avro record schema");
+    }
+    return parsed;
   }
 }
