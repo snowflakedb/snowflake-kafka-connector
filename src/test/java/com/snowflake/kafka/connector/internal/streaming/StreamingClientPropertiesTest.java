@@ -23,6 +23,7 @@ import static com.snowflake.kafka.connector.internal.TestUtils.getConnectorConfi
 import static com.snowflake.kafka.connector.internal.streaming.StreamingClientProperties.STREAMING_CLIENT_V2_PREFIX_NAME;
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.snowflake.kafka.connector.CapturingLogAppender;
 import com.snowflake.kafka.connector.Constants.KafkaConnectorConfigParams;
 import com.snowflake.kafka.connector.Utils;
 import com.snowflake.kafka.connector.config.AuthenticatorType;
@@ -39,11 +40,14 @@ import java.nio.file.Path;
 import java.security.PrivateKey;
 import java.util.Base64;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
 import org.apache.kafka.common.config.types.Password;
+import org.apache.log4j.Level;
+import org.apache.log4j.Logger;
 import org.junit.Assert;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -242,27 +246,12 @@ public class StreamingClientPropertiesTest {
   @Test
   void overrideMapValuesAreNotLoggedAndKeysCannotForgeLogLines() {
     // GIVEN
-    org.apache.log4j.Logger logger =
-        org.apache.log4j.Logger.getLogger(StreamingClientProperties.class);
-    java.util.List<String> messages = new java.util.ArrayList<>();
-    org.apache.log4j.AppenderSkeleton appender =
-        new org.apache.log4j.AppenderSkeleton() {
-          @Override
-          protected void append(org.apache.log4j.spi.LoggingEvent event) {
-            messages.add(event.getRenderedMessage());
-          }
-
-          @Override
-          public void close() {}
-
-          @Override
-          public boolean requiresLayout() {
-            return false;
-          }
-        };
-    org.apache.log4j.Level previousLevel = logger.getLevel();
+    Logger logger = Logger.getLogger(StreamingClientProperties.class);
+    CapturingLogAppender appender = new CapturingLogAppender();
+    List<String> messages = appender.messages();
+    Level previousLevel = logger.getLevel();
     logger.addAppender(appender);
-    logger.setLevel(org.apache.log4j.Level.INFO);
+    logger.setLevel(Level.INFO);
 
     Map<String, String> connectorConfig =
         SnowflakeSinkConnectorConfigBuilder.streamingConfig().build();

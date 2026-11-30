@@ -15,9 +15,7 @@ import com.snowflake.kafka.connector.internal.TestUtils;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import org.apache.log4j.AppenderSkeleton;
 import org.apache.log4j.Logger;
-import org.apache.log4j.spi.LoggingEvent;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.contrib.java.lang.system.EnvironmentVariables;
@@ -406,7 +404,7 @@ public class UtilsTest {
   @Test
   public void testInvalidCommaSeparatedKeyValuePairsDoesNotLogInput() {
     Logger logger = Logger.getLogger(Utils.class);
-    CapturingAppender appender = new CapturingAppender();
+    CapturingLogAppender appender = new CapturingLogAppender();
     logger.addAppender(appender);
     try {
       String secretInput = "password:hunter2,broken\nFORGED LOG LINE";
@@ -420,27 +418,6 @@ public class UtilsTest {
       assertFalse(appender.rendered().contains("FORGED LOG LINE"));
     } finally {
       logger.removeAppender(appender);
-    }
-  }
-
-  private static class CapturingAppender extends AppenderSkeleton {
-    private final StringBuilder out = new StringBuilder();
-
-    @Override
-    protected void append(LoggingEvent event) {
-      out.append(event.getRenderedMessage()).append('\n');
-    }
-
-    @Override
-    public void close() {}
-
-    @Override
-    public boolean requiresLayout() {
-      return false;
-    }
-
-    String rendered() {
-      return out.toString();
     }
   }
 }
