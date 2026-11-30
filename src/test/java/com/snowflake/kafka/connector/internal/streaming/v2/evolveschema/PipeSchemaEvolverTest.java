@@ -77,6 +77,50 @@ class PipeSchemaEvolverTest {
   }
 
   @Test
+  void exhaustedRetriesPauseNewSchemasForEveryPipeUntilThePauseEnds() {
+    Schema a = struct("a");
+    Schema b = struct("b");
+    evolver.evolveIfNeeded(clientQ, "Q", "C", 0, b, b);
+    when(clientP.evolveSchema(any(), anyString(), anyBoolean(), anyString(), anyString()))
+        .thenThrow(retriesExhausted())
+        .thenReturn(mock(EvolveSchemaResult.class));
+
+    assertThatExceptionOfType(SFException.class)
+        .isThrownBy(() -> evolver.evolveIfNeeded(clientP, "P", "C", 0, a, a));
+    nanoTime.addAndGet(PipeSchemaEvolver.RETRIES_EXHAUSTED_PAUSE.toNanos() - 1);
+    assertThat(evolver.evolveIfNeeded(clientP, "P", "C", 0, a, a))
+        .isEqualTo(PipeSchemaEvolver.Result.PAUSED);
+    assertThat(evolver.evolveIfNeeded(clientQ, "Q", "C", 0, a, a))
+        .isEqualTo(PipeSchemaEvolver.Result.PAUSED);
+    // A schema already evolved needs no call, so it isn't paused.
+    assertThat(evolver.evolveIfNeeded(clientQ, "Q", "C", 1, b, b))
+        .isEqualTo(PipeSchemaEvolver.Result.NOT_NEEDED);
+    verifyEvolveCalls(clientP, times(1));
+    verifyEvolveCalls(clientQ, times(1));
+
+    nanoTime.addAndGet(1);
+    assertThat(evolver.evolveIfNeeded(clientP, "P", "C", 0, a, a))
+        .isEqualTo(PipeSchemaEvolver.Result.EVOLVED);
+  }
+
+  @Test
+  void countsExhaustedRetriesInARowUntilSnowflakeAnswers() {
+    Schema a = struct("a");
+    when(clientP.evolveSchema(any(), anyString(), anyBoolean(), anyString(), anyString()))
+        .thenThrow(retriesExhausted())
+        .thenThrow(retriesExhausted())
+        .thenThrow(new SFException("SfApiUserError", "declined", 400, "Bad Request"))
+        .thenThrow(retriesExhausted());
+
+    for (int expected : new int[] {1, 2, 0, 1}) {
+      assertThatExceptionOfType(SFException.class)
+          .isThrownBy(() -> evolver.evolveIfNeeded(clientP, "P", "C", 0, a, a));
+      assertThat(evolver.consecutiveRetriesExhausted()).isEqualTo(expected);
+      nanoTime.addAndGet(PipeSchemaEvolver.RETRIES_EXHAUSTED_PAUSE.toNanos());
+    }
+  }
+
+  @Test
   void schemaRejectedForItselfIsNotSentAgain() {
     Schema a = struct("a");
     SFException invalid =
@@ -227,6 +271,11 @@ class PipeSchemaEvolverTest {
     when(client.evolveSchema(any(), anyString(), anyBoolean(), anyString(), anyString()))
         .thenReturn(mock(EvolveSchemaResult.class));
     return client;
+  }
+
+  private static SFException retriesExhausted() {
+    return new SFException(
+        PipeSchemaEvolver.HTTP_RETRIES_EXHAUSTED_ERROR, "retries ran out", 503, "Unavailable");
   }
 
   private static Schema struct(String field) {

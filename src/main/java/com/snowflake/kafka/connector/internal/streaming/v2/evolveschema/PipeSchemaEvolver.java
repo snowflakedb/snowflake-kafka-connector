@@ -14,6 +14,7 @@ import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.LongSupplier;
 import org.apache.kafka.connect.data.Schema;
 
@@ -31,6 +32,23 @@ public class PipeSchemaEvolver {
 
   /** How long the evolver stays off after Snowflake answers that evolve-schema is not enabled. */
   static final Duration NOT_ENABLED_RETRY_INTERVAL = Duration.ofMinutes(5);
+
+  /** The SDK's error code name for a call whose retries for transient failures ran out. */
+  public static final String HTTP_RETRIES_EXHAUSTED_ERROR = "HttpRetriesExhaustedError";
+
+  /**
+   * How long calls pause after one runs out of retries. A call can take about 165 seconds of SDK
+   * retries, so channels each making their own call in one {@code put()} could add up past {@code
+   * max.poll.interval.ms}. During the pause, a record whose schema needs a call is redelivered
+   * without one.
+   */
+  public static final Duration RETRIES_EXHAUSTED_PAUSE = Duration.ofMinutes(1);
+
+  /**
+   * Max calls in a row, across the task's channels, that run out of retries before the task fails:
+   * about 20 minutes of a Snowflake outage instead of stalling the partitions silently.
+   */
+  public static final int MAX_CONSECUTIVE_RETRIES_EXHAUSTED = 5;
 
   /** The SDK's error code name for Snowflake's 403 {@code ERR_EVOLVE_SCHEMA_NOT_ENABLED}. */
   static final String EVOLVE_SCHEMA_NOT_ENABLED = "EvolveSchemaNotEnabled";
@@ -51,6 +69,10 @@ public class PipeSchemaEvolver {
   private final Map<String, EvolvedSchemas> evolvedByPipe = new ConcurrentHashMap<>();
   // System.nanoTime() before which the evolver is off; 0 when it's on.
   private volatile long notEnabledUntilNanos;
+  // System.nanoTime() before which calls are paused after one ran out of retries; 0 when not.
+  private volatile long pausedUntilNanos;
+  // Calls in a row that ran out of retries; kept across channels, so a rebalance doesn't reset it.
+  private final AtomicInteger consecutiveRetriesExhausted = new AtomicInteger();
 
   /** What {@link #evolveIfNeeded} did. */
   public enum Result {
@@ -64,7 +86,12 @@ public class PipeSchemaEvolver {
      * Snowflake answered that evolve-schema is off for the account; the evolver is off for {@link
      * #NOT_ENABLED_RETRY_INTERVAL}.
      */
-    NOT_ENABLED
+    NOT_ENABLED,
+    /**
+     * The schema needs a call, but calls are paused after one ran out of retries; no call was made,
+     * and the record should be redelivered.
+     */
+    PAUSED
   }
 
   public PipeSchemaEvolver() {
@@ -72,7 +99,7 @@ public class PipeSchemaEvolver {
   }
 
   @VisibleForTesting
-  PipeSchemaEvolver(LongSupplier nanoTime) {
+  public PipeSchemaEvolver(LongSupplier nanoTime) {
     this.nanoTime = nanoTime;
   }
 
@@ -90,7 +117,9 @@ public class PipeSchemaEvolver {
   /**
    * Evolves {@code pipe}'s table to {@code columnSchema}, unless it was already evolved for {@code
    * valueSchema}. Does nothing if {@code valueSchema} is not a struct, or while the evolver is off
-   * because evolve-schema was found to be off for the account.
+   * because evolve-schema was found to be off for the account. Makes no call, and returns {@link
+   * Result#PAUSED}, for a schema that needs one while calls are paused after one ran out of
+   * retries.
    *
    * @param client the SDK client for {@code pipe}
    * @param pipe pipe the record is appended to
@@ -125,6 +154,9 @@ public class PipeSchemaEvolver {
       }
       Result result = Result.NOT_NEEDED;
       if (!evolved.schemas.contains(valueSchema)) {
+        if (isPaused()) {
+          return Result.PAUSED;
+        }
         EvolveSchemaResult evolveResult;
         try {
           evolveResult =
@@ -135,6 +167,15 @@ public class PipeSchemaEvolver {
                   channelName,
                   Long.toString(offset));
         } catch (SFException e) {
+          if (HTTP_RETRIES_EXHAUSTED_ERROR.equals(e.getErrorCodeName())) {
+            consecutiveRetriesExhausted.incrementAndGet();
+            long until = nanoTime.getAsLong() + RETRIES_EXHAUSTED_PAUSE.toNanos();
+            // 0 means not paused, so a deadline that lands on 0 moves 1ns later.
+            pausedUntilNanos = until == 0 ? 1 : until;
+            throw e;
+          }
+          // Snowflake answered, so it isn't an outage.
+          consecutiveRetriesExhausted.set(0);
           if (isRejectionOfTheSchema(e)) {
             if (evolved.rejected.size() >= MAX_SCHEMAS_PER_PIPE) {
               evolved.rejected.clear();
@@ -154,6 +195,7 @@ public class PipeSchemaEvolver {
               NOT_ENABLED_RETRY_INTERVAL);
           return Result.NOT_ENABLED;
         }
+        consecutiveRetriesExhausted.set(0);
         LOGGER.info(
             "Evolved schema for pipe {} at channel {} offset {}: added={}, alreadyPresent={},"
                 + " madeNullable={}",
@@ -194,6 +236,26 @@ public class PipeSchemaEvolver {
         && code != null
         && (code.equals(ERR_EVOLVE_SCHEMA_INVALID_SCHEMA)
             || code.startsWith(ERR_CHANNEL_SCHEMA_EVOLUTION_PREFIX));
+  }
+
+  /**
+   * Calls in a row, across the task's channels, that ran out of retries; reset when Snowflake
+   * answers a call.
+   */
+  public int consecutiveRetriesExhausted() {
+    return consecutiveRetriesExhausted.get();
+  }
+
+  private boolean isPaused() {
+    long until = pausedUntilNanos;
+    if (until == 0) {
+      return false;
+    }
+    if (nanoTime.getAsLong() - until < 0) {
+      return true;
+    }
+    pausedUntilNanos = 0;
+    return false;
   }
 
   private boolean isOff() {
