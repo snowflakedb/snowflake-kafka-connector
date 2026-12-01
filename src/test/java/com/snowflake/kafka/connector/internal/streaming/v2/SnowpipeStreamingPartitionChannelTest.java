@@ -12,6 +12,7 @@ import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockingDetails;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
@@ -59,6 +60,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Predicate;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.connect.data.Schema;
@@ -762,14 +764,180 @@ class SnowpipeStreamingPartitionChannelTest {
   }
 
   @Test
-  void insertRecord_evolveSchemaFails_doesNotAppend() {
+  void insertRecord_evolveSchemaRejected_sendsRecordToErrorHandler() {
     SnowpipeStreamingPartitionChannel channel = createEvolveSchemaChannel();
     trackingClient.evolveSchemaFailure =
-        new SFException("SfApiUserError", "ERR_EVOLVE_SCHEMA_INVALID_SCHEMA", 400, "Bad Request");
+        sdkError("SfApiUserError", 400, "ERR_EVOLVE_SCHEMA_INVALID_SCHEMA");
+    channel.getChannel();
+    SinkRecord record = buildStructRecord(0);
+
+    assertTrue(channel.insertRecord(record));
+
+    verify(mockErrorHandler).handleError(trackingClient.evolveSchemaFailure, record);
+    verify(mockTaskMetrics, never()).markRecordsAppended(anyLong());
+  }
+
+  @Test
+  void insertRecord_evolveSchemaPipeNotFound_sendsRecordToErrorHandler() {
+    SnowpipeStreamingPartitionChannel channel = createEvolveSchemaChannel();
+    // The SDK reports Snowflake's 404s as SfApiUserError too.
+    trackingClient.evolveSchemaFailure =
+        sdkError("SfApiUserError", 400, "ERR_PIPE_DOES_NOT_EXIST_OR_NOT_AUTHORIZED");
+    channel.getChannel();
+    SinkRecord record = buildStructRecord(0);
+
+    assertTrue(channel.insertRecord(record));
+
+    verify(mockErrorHandler).handleError(trackingClient.evolveSchemaFailure, record);
+    verify(mockTaskMetrics, never()).markRecordsAppended(anyLong());
+  }
+
+  @Test
+  void insertRecord_evolveSchemaRetriesExhausted_leavesRecordForRedelivery() {
+    SnowpipeStreamingPartitionChannel channel = createEvolveSchemaChannel();
+    trackingClient.evolveSchemaFailure = sdkError("HttpRetriesExhaustedError", 500, null);
+    channel.getChannel();
+
+    assertFalse(channel.insertRecord(buildStructRecord(0)));
+
+    verify(mockErrorHandler, never()).handleError(any(), any());
+    verify(mockTaskMetrics, never()).markRecordsAppended(anyLong());
+  }
+
+  @Test
+  void insertRecord_evolveSchemaNotEnabled_appendsRecord() {
+    SnowpipeStreamingPartitionChannel channel = createEvolveSchemaChannel();
+    trackingClient.evolveSchemaFailure =
+        sdkError("EvolveSchemaNotEnabled", 403, "ERR_EVOLVE_SCHEMA_NOT_ENABLED");
+    channel.getChannel();
+
+    assertTrue(channel.insertRecord(buildStructRecord(0)));
+    assertTrue(channel.insertRecord(buildStructRecord(1)));
+
+    // The evolver is off after the first answer, so the second record doesn't call again.
+    verify(trackingClient, times(1)).evolveSchema(any(), any(), eq(false));
+    verify(mockTaskMetrics, times(2)).markRecordsAppended(1L);
+  }
+
+  @Test
+  void insertRecord_evolveSchemaPipeNotSupported_appendsRecord() {
+    SnowpipeStreamingPartitionChannel channel = createEvolveSchemaChannel();
+    // A user-defined pipe that selects its columns can't load new columns.
+    trackingClient.evolveSchemaFailure =
+        sdkError("SfApiUserError", 400, "ERR_EVOLVE_SCHEMA_PIPE_NOT_SUPPORTED");
+    channel.getChannel();
+
+    assertTrue(channel.insertRecord(buildStructRecord(0)));
+    assertTrue(channel.insertRecord(buildStructRecord(1)));
+
+    verify(mockErrorHandler, never()).handleError(any(), any());
+    // No more calls for the pipe after the first answer.
+    verify(trackingClient, times(1)).evolveSchema(any(), any(), eq(false));
+    verify(mockTaskMetrics, times(2)).markRecordsAppended(1L);
+  }
+
+  @Test
+  void insertRecord_evolveSchemaUnexpectedFailure_failsWithoutAppending() {
+    SnowpipeStreamingPartitionChannel channel = createEvolveSchemaChannel();
+    trackingClient.evolveSchemaFailure = sdkError("InvalidRequest", 400, null);
     channel.getChannel();
 
     assertThrows(SFException.class, () -> channel.insertRecord(buildStructRecord(0)));
+    verify(mockErrorHandler, never()).handleError(any(), any());
     verify(mockTaskMetrics, never()).markRecordsAppended(anyLong());
+  }
+
+  @Test
+  void insertRecord_evolveSchemaClientInvalid_reopensChannelAndRedelivers() {
+    SnowpipeStreamingPartitionChannel channel = createEvolveSchemaChannel();
+    trackingClient.evolveSchemaFailure = sdkError("InvalidClientError", 409, null);
+    channel.getChannel();
+
+    assertFalse(channel.insertRecord(buildStructRecord(0)));
+    assertEquals(2, trackingClientSupplier.getTotalChannelsCreated());
+    verify(mockTaskMetrics, never()).markRecordsAppended(anyLong());
+
+    // The redelivered record evolves and appends on the reopened channel.
+    trackingClient.evolveSchemaFailure = null;
+    assertTrue(channel.insertRecord(buildStructRecord(0)));
+    verify(mockTaskMetrics).markRecordsAppended(1L);
+  }
+
+  @Test
+  void insertRecord_evolveSchemaRetriesExhausted_pausesCallsForOtherChannels() {
+    AtomicLong now = new AtomicLong();
+    PipeSchemaEvolver evolver = new PipeSchemaEvolver(now::get);
+    SnowpipeStreamingPartitionChannel first = createEvolveSchemaChannel(evolver);
+    SnowpipeStreamingPartitionChannel second = createEvolveSchemaChannel(evolver);
+    trackingClient.evolveSchemaFailure = sdkError("HttpRetriesExhaustedError", 500, null);
+    first.getChannel();
+    second.getChannel();
+
+    assertFalse(first.insertRecord(buildStructRecord(0)));
+    // The other channel redelivers its record without a blocking call of its own.
+    assertFalse(second.insertRecord(buildStructRecord(0)));
+    verify(trackingClient, times(1)).evolveSchema(any(), any(), eq(false));
+    verify(mockTaskMetrics, never()).markRecordsAppended(anyLong());
+
+    // After the pause, the next record calls again.
+    trackingClient.evolveSchemaFailure = null;
+    now.addAndGet(PipeSchemaEvolver.RETRIES_EXHAUSTED_PAUSE.toNanos());
+    assertTrue(second.insertRecord(buildStructRecord(0)));
+    verify(trackingClient, times(2)).evolveSchema(any(), any(), eq(false));
+  }
+
+  @Test
+  void insertRecord_evolveSchemaRetriesExhaustedTooOften_failsTask() {
+    AtomicLong now = new AtomicLong();
+    PipeSchemaEvolver evolver = new PipeSchemaEvolver(now::get);
+    // Two channels share the count, as channels rebuilt by a rebalance do.
+    SnowpipeStreamingPartitionChannel first = createEvolveSchemaChannel(evolver);
+    SnowpipeStreamingPartitionChannel second = createEvolveSchemaChannel(evolver);
+    trackingClient.evolveSchemaFailure = sdkError("HttpRetriesExhaustedError", 500, null);
+    first.getChannel();
+    second.getChannel();
+
+    for (int i = 0; i < PipeSchemaEvolver.MAX_CONSECUTIVE_RETRIES_EXHAUSTED; i++) {
+      SnowpipeStreamingPartitionChannel channel = i % 2 == 0 ? first : second;
+      assertFalse(channel.insertRecord(buildStructRecord(0)));
+      now.addAndGet(PipeSchemaEvolver.RETRIES_EXHAUSTED_PAUSE.toNanos());
+    }
+    assertThrows(ConnectException.class, () -> second.insertRecord(buildStructRecord(0)));
+  }
+
+  @Test
+  void insertRecord_evolveSchemaSuccess_resetsTheRetriesExhaustedCount() {
+    AtomicLong now = new AtomicLong();
+    PipeSchemaEvolver evolver = new PipeSchemaEvolver(now::get);
+    SnowpipeStreamingPartitionChannel channel = createEvolveSchemaChannel(evolver);
+    SFException exhausted = sdkError("HttpRetriesExhaustedError", 500, null);
+    trackingClient.evolveSchemaFailure = exhausted;
+    channel.getChannel();
+    for (int i = 0; i < PipeSchemaEvolver.MAX_CONSECUTIVE_RETRIES_EXHAUSTED; i++) {
+      assertFalse(channel.insertRecord(buildStructRecord(0)));
+      now.addAndGet(PipeSchemaEvolver.RETRIES_EXHAUSTED_PAUSE.toNanos());
+    }
+
+    trackingClient.evolveSchemaFailure = null;
+    assertTrue(channel.insertRecord(buildStructRecord(0)));
+    trackingClient.evolveSchemaFailure = exhausted;
+
+    // A new schema fails again, but the count started over after the success.
+    assertFalse(channel.insertRecord(buildRecordWithSchema(1, OTHER_STRUCT_SCHEMA)));
+  }
+
+  private static final Schema OTHER_STRUCT_SCHEMA =
+      SchemaBuilder.struct().field("other", Schema.INT64_SCHEMA).build();
+
+  private SinkRecord buildRecordWithSchema(long offset, Schema schema) {
+    return SinkRecordBuilder.forTopicPartition(TOPIC_NAME, PARTITION)
+        .withSchemaAndValue(new SchemaAndValue(schema, new Struct(schema).put("other", offset)))
+        .withOffset(offset)
+        .build();
+  }
+
+  private static SFException sdkError(String errorCodeName, int status, String snowflakeCode) {
+    return new SFException(errorCodeName, "evolve-schema failed", status, "", snowflakeCode);
   }
 
   @Test
@@ -815,13 +983,20 @@ class SnowpipeStreamingPartitionChannelTest {
 
   /** A channel with an evolver, on a spy of the tracking client so its calls can be verified. */
   private SnowpipeStreamingPartitionChannel createEvolveSchemaChannel() {
-    trackingClient = spy(trackingClient);
+    return createEvolveSchemaChannel(new PipeSchemaEvolver());
+  }
+
+  /** A channel with {@code evolver}, on a spy of the tracking client, shared by every channel. */
+  private SnowpipeStreamingPartitionChannel createEvolveSchemaChannel(PipeSchemaEvolver evolver) {
+    if (!mockingDetails(trackingClient).isSpy()) {
+      trackingClient = spy(trackingClient);
+    }
     return createPartitionChannel(
         invalidClient -> {
           throw new UnsupportedOperationException("ClientRecreator not wired in this test");
         },
         mockTaskMetrics,
-        Optional.of(new PipeSchemaEvolver()));
+        Optional.of(evolver));
   }
 
   @Test
