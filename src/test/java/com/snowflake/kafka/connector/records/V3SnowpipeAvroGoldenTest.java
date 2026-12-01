@@ -41,8 +41,33 @@ class V3SnowpipeAvroGoldenTest {
   private static final String TOPIC = "topic";
   private static final int MAX_REPORTED_FAILURES = 20;
 
+  // The corpus has values nested up to the converter's depth limit, which need more stack to decode
+  // than a test thread has by default.
+  private static final long STACK_BYTES = 64L << 20;
+
   @Test
-  void recordContentMatchesKc3ForRecordedMessages() throws Exception {
+  void recordContentMatchesKc3ForRecordedMessages() throws Throwable {
+    Throwable[] failure = new Throwable[1];
+    Thread thread =
+        new Thread(
+            null,
+            () -> {
+              try {
+                replayRecordedMessages();
+              } catch (Throwable t) {
+                failure[0] = t;
+              }
+            },
+            "golden-replay",
+            STACK_BYTES);
+    thread.start();
+    thread.join();
+    if (failure[0] != null) {
+      throw failure[0];
+    }
+  }
+
+  private void replayRecordedMessages() throws Exception {
     Map<Integer, String> schemas = new HashMap<>();
     MockSchemaRegistryClient registry =
         new MockSchemaRegistryClient() {
