@@ -1,6 +1,8 @@
 package com.snowflake.kafka.connector.records;
 
+import io.confluent.kafka.schemaregistry.ParsedSchema;
 import io.confluent.kafka.schemaregistry.client.SchemaRegistryClient;
+import io.confluent.kafka.schemaregistry.client.rest.entities.RuleMode;
 import io.confluent.kafka.serializers.AbstractKafkaSchemaSerDeConfig;
 import io.confluent.kafka.serializers.KafkaAvroDeserializer;
 import io.confluent.kafka.serializers.KafkaAvroDeserializerConfig;
@@ -27,10 +29,10 @@ import org.apache.kafka.connect.storage.Converter;
  * key.converter}.
  *
  * <p>Supports the optional {@value #READER_SCHEMA_CONFIG} property: an Avro schema that every
- * record is resolved to (projection, defaults, aliases, and type promotion) before conversion. The
- * reader schema carries no Data Contracts rules, so with it set the writer schema's rules, such as
- * field encryption, don't run. Schema Registry connection, authentication, and TLS settings are the
- * standard Confluent deserializer properties.
+ * record is resolved to (projection, defaults, aliases, and type promotion) before conversion. Data
+ * Contracts rules attached to the writer schema, such as validation or field encryption, are never
+ * run. Schema Registry connection, authentication, and TLS settings are the standard Confluent
+ * deserializer properties.
  *
  * <p>Every record that can't be converted, including one that fails because Schema Registry is
  * unreachable or rejects the credentials, throws {@link DataException}. Kafka Connect then fails
@@ -45,6 +47,7 @@ public final class V3SnowpipeAvroConverter implements Converter, Closeable {
   private final SchemaRegistryClient registryOverride;
   private KafkaAvroDeserializer deserializer;
   private Schema readerSchema;
+  private boolean isKey;
 
   /** Creates a converter that builds its Schema Registry client from its configuration. */
   public V3SnowpipeAvroConverter() {
@@ -59,6 +62,7 @@ public final class V3SnowpipeAvroConverter implements Converter, Closeable {
   @Override
   public void configure(Map<String, ?> configs, boolean isKey) {
     this.readerSchema = parseReaderSchema(configs.get(READER_SCHEMA_CONFIG));
+    this.isKey = isKey;
     Map<String, Object> deserializerConfigs = withDefaults(configs);
     deserializerConfigs.remove(READER_SCHEMA_CONFIG);
     // The value mapper reproduces the KC v3 rendering from generic records whose date, time,
@@ -80,8 +84,8 @@ public final class V3SnowpipeAvroConverter implements Converter, Closeable {
     }
     KafkaAvroDeserializer configured =
         registryOverride == null
-            ? new KafkaAvroDeserializer()
-            : new KafkaAvroDeserializer(registryOverride);
+            ? new RuleFreeDeserializer()
+            : new RuleFreeDeserializer(registryOverride);
     configured.configure(deserializerConfigs, isKey);
     close();
     this.deserializer = configured;
@@ -102,12 +106,16 @@ public final class V3SnowpipeAvroConverter implements Converter, Closeable {
   }
 
   /**
-   * Converts a Confluent-framed Avro record. A null payload is a tombstone. Malformed payloads,
-   * unknown schema ids, Schema Registry failures, data that isn't an Avro record, records that
-   * can't be resolved to the reader schema, values that can't be mapped, and values nested more
-   * than {@value V3SnowpipeAvroValueMapper#MAX_DEPTH} records, arrays, or maps deep throw {@link
-   * DataException}. So do values nested deeper than the calling thread's stack can decode or map,
-   * which on a small stack can be fewer than {@value V3SnowpipeAvroValueMapper#MAX_DEPTH} levels.
+   * Converts a Confluent-framed Avro record. A null value payload is a tombstone, and a null key
+   * payload is an empty key. Malformed payloads, unknown schema ids, Schema Registry failures, data
+   * that isn't an Avro record, records that can't be resolved to the reader schema, values that
+   * can't be mapped, values nested more than {@value V3SnowpipeAvroValueMapper#MAX_DEPTH} records,
+   * arrays, or maps deep, and values over the length limits Kafka Connector v3 enforced (names and
+   * map keys of {@value V3SnowpipeAvroValueMapper#MAX_NAME_LENGTH} characters, strings of {@value
+   * V3SnowpipeAvroValueMapper#MAX_STRING_LENGTH} characters, numbers of {@value
+   * V3SnowpipeAvroValueMapper#MAX_NUMBER_DIGITS} digits) throw {@link DataException}. So do values
+   * nested deeper than the calling thread's stack can decode or map, which on a small stack can be
+   * fewer than {@value V3SnowpipeAvroValueMapper#MAX_DEPTH} levels.
    */
   @Override
   public SchemaAndValue toConnectData(String topic, byte[] value) {
@@ -120,7 +128,9 @@ public final class V3SnowpipeAvroConverter implements Converter, Closeable {
       throw new IllegalStateException(getClass().getName() + " is not configured");
     }
     if (value == null) {
-      return SchemaAndValue.NULL;
+      // As in Kafka Connector v3, a record without a key still has an empty key document and
+      // schema id 0 in RECORD_METADATA.
+      return isKey ? new SchemaAndValue(null, new V3SnowpipeAvroRecord(0)) : SchemaAndValue.NULL;
     }
     Object datum;
     try {
@@ -138,17 +148,17 @@ public final class V3SnowpipeAvroConverter implements Converter, Closeable {
     } catch (RuntimeException | StackOverflowError e) {
       throw new DataException("Failed to deserialize Avro data for topic " + topic, e);
     }
-    if (datum == null) {
-      return SchemaAndValue.NULL;
-    }
     if (!(datum instanceof GenericRecord)) {
       throw new DataException(
-          "Expected an Avro record for topic " + topic + " but got " + datum.getClass().getName());
+          "Expected an Avro record for topic "
+              + topic
+              + " but got "
+              + (datum == null ? "null" : datum.getClass().getName()));
     }
     GenericRecord record = (GenericRecord) datum;
     try {
       V3SnowpipeAvroRecord converted = new V3SnowpipeAvroRecord(schemaId(value));
-      V3SnowpipeAvroValueMapper.putFields(record.getSchema(), record, converted);
+      V3SnowpipeAvroValueMapper.putFields(record.getSchema(), record, converted, isKey);
       return new SchemaAndValue(null, converted);
     } catch (RuntimeException | StackOverflowError e) {
       throw new DataException("Failed to convert Avro record for topic " + topic, e);
@@ -174,6 +184,32 @@ public final class V3SnowpipeAvroConverter implements Converter, Closeable {
     if (deserializer != null) {
       deserializer.close();
       deserializer = null;
+    }
+  }
+
+  /**
+   * Deserializes without running Schema Registry Data Contracts rules attached to the writer
+   * schema, so validation, transformation, and field decryption rules never change or reject a
+   * record.
+   */
+  private static final class RuleFreeDeserializer extends KafkaAvroDeserializer {
+    RuleFreeDeserializer() {}
+
+    RuleFreeDeserializer(SchemaRegistryClient client) {
+      super(client);
+    }
+
+    @Override
+    protected Object executeRules(
+        String subject,
+        String topic,
+        Headers headers,
+        Object original,
+        RuleMode ruleMode,
+        ParsedSchema source,
+        ParsedSchema target,
+        Object message) {
+      return message;
     }
   }
 

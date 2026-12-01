@@ -675,10 +675,10 @@ class V3SnowpipeAvroConverterTest {
   }
 
   @Test
-  void topLevelNullAvroValueIsATombstone() throws Exception {
+  void topLevelNullAvroValueIsRejectedLikeKc3() throws Exception {
     byte[] payload = framed(Schema.create(Schema.Type.NULL), null);
-    assertSame(
-        SchemaAndValue.NULL, converter(Collections.emptyMap()).toConnectData(TOPIC, payload));
+    assertThrows(
+        DataException.class, () -> converter(Collections.emptyMap()).toConnectData(TOPIC, payload));
   }
 
   @Test
@@ -716,9 +716,9 @@ class V3SnowpipeAvroConverterTest {
     record.put("d", unscaled("1.25"));
 
     Map<String, Object> first = new LinkedHashMap<>();
-    V3SnowpipeAvroValueMapper.putFields(schema, record, first);
+    V3SnowpipeAvroValueMapper.putFields(schema, record, first, false);
     Map<String, Object> second = new LinkedHashMap<>();
-    V3SnowpipeAvroValueMapper.putFields(schema, record, second);
+    V3SnowpipeAvroValueMapper.putFields(schema, record, second, false);
     assertEquals(first, second);
     assertEquals(2, ((ByteBuffer) record.get("b")).remaining());
   }

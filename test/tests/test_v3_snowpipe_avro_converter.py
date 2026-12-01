@@ -111,7 +111,9 @@ def test_v3_snowpipe_avro_converter(
         "RECORD_CONTENT:cust:email::string AS EMAIL, "
         "TO_TIMESTAMP_NTZ(RECORD_CONTENT:ts::NUMBER, 3)::string AS TS, "
         "RECORD_CONTENT:big::string AS BIG, "
-        "TYPEOF(RECORD_CONTENT:big) AS BIG_TYPE"
+        "TYPEOF(RECORD_CONTENT:big) AS BIG_TYPE, "
+        "TYPEOF(RECORD_CONTENT:amt) AS AMT_TYPE, "
+        "TYPEOF(RECORD_CONTENT:ratio) AS RATIO_TYPE"
     )[0]
 
     content = json.loads(row["RECORD_CONTENT"])
@@ -123,6 +125,8 @@ def test_v3_snowpipe_avro_converter(
     assert row["TS"] == "2024-01-15 10:00:00.000"
     assert row["BIG"] == "12345678901234567890123456789012345678"
     assert row["BIG_TYPE"] == "INTEGER"
+    assert row["AMT_TYPE"] == "DECIMAL"
+    assert row["RATIO_TYPE"] == "VARCHAR"
 
     metadata = json.loads(row["RECORD_METADATA"])
     assert isinstance(metadata.get("schema_id"), int), row["RECORD_METADATA"]
