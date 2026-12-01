@@ -180,6 +180,39 @@ class PipeSchemaEvolverTest {
   }
 
   @Test
+  void pipeNotSupportedStopsCallsForThatPipeOnly() {
+    Schema a = struct("a");
+    Schema b = struct("b");
+    when(clientP.evolveSchema(any(), anyString(), anyBoolean(), anyString(), anyString()))
+        .thenThrow(pipeNotSupported());
+
+    assertThat(evolver.evolveIfNeeded(clientP, "P", "C", 0, a, a))
+        .isEqualTo(PipeSchemaEvolver.Result.PIPE_NOT_SUPPORTED);
+    // Later records for the pipe, of any schema, make no call.
+    assertThat(evolver.evolveIfNeeded(clientP, "P", "C", 1, b, b))
+        .isEqualTo(PipeSchemaEvolver.Result.NOT_NEEDED);
+    verifyEvolveCalls(clientP, times(1));
+
+    assertThat(evolver.evolveIfNeeded(clientQ, "Q", "C", 0, a, a))
+        .isEqualTo(PipeSchemaEvolver.Result.EVOLVED);
+  }
+
+  @Test
+  void forgetPipeCallsAgainForAPipeThatWasNotSupported() {
+    Schema a = struct("a");
+    when(clientP.evolveSchema(any(), anyString(), anyBoolean(), anyString(), anyString()))
+        .thenThrow(pipeNotSupported())
+        .thenReturn(mock(EvolveSchemaResult.class));
+    evolver.evolveIfNeeded(clientP, "P", "C", 0, a, a);
+
+    // The pipe may have been recreated with MATCH_BY_COLUMN_NAME.
+    evolver.forgetPipe("P");
+
+    assertThat(evolver.evolveIfNeeded(clientP, "P", "C", 1, a, a))
+        .isEqualTo(PipeSchemaEvolver.Result.EVOLVED);
+  }
+
+  @Test
   void skipsNullAndNonStructSchemas() {
     evolver.evolveIfNeeded(clientP, "P", "C", 0, null, null);
     evolver.evolveIfNeeded(clientP, "P", "C", 0, Schema.STRING_SCHEMA, Schema.STRING_SCHEMA);
@@ -276,6 +309,15 @@ class PipeSchemaEvolverTest {
   private static SFException retriesExhausted() {
     return new SFException(
         PipeSchemaEvolver.HTTP_RETRIES_EXHAUSTED_ERROR, "retries ran out", 503, "Unavailable");
+  }
+
+  private static SFException pipeNotSupported() {
+    return new SFException(
+        PipeSchemaEvolver.SF_API_USER_ERROR,
+        "declined",
+        400,
+        "Bad Request",
+        PipeSchemaEvolver.ERR_EVOLVE_SCHEMA_PIPE_NOT_SUPPORTED);
   }
 
   private static Schema struct(String field) {
