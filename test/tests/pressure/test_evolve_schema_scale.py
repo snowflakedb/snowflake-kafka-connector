@@ -16,7 +16,9 @@ import pytest
 from lib.driver import KafkaDriver
 from lib.evolve_schema import (
     ID_FIELD,
+    TABLE_COLUMNS,
     column_types,
+    config,
     envelope,
     field,
     require,
@@ -219,6 +221,159 @@ def test_many_tasks_same_new_schema(
 
     assert column_types(table)["F1"] == "NUMBER(10,0)"
     assert calls <= 2 * partitions  # one call per task per schema, two schemas
+
+
+def _send_batch(driver, topics, partitions, version, first_id, per_partition):
+    """Sends `per_partition` records of schema `version` to every partition of every topic at
+    once, with IDs from `first_id`. Returns the number of records sent."""
+    threads = []
+    next_id = first_id
+    for topic in topics:
+        for p in range(partitions):
+            payloads = [_payload(version, next_id + i) for i in range(per_partition)]
+            next_id += per_partition
+            threads.append(
+                threading.Thread(
+                    target=send,
+                    args=(driver, topic, _schema(version), payloads),
+                    kwargs={"partition": p},
+                )
+            )
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return next_id - first_id
+
+
+def _wait_for_counts(tables, expected, timeout=MAX_POLL_INTERVAL_S):
+    """Polls every second until each table has `expected` rows; returns when the last one does."""
+    deadline = time.monotonic() + timeout
+    pending = list(tables)
+    while pending:
+        pending = [t for t in pending if _count(t) < expected]
+        if not pending:
+            break
+        if time.monotonic() >= deadline:
+            raise AssertionError(
+                f"Timed out after {timeout}s: {[t.name for t in pending]} below {expected} rows"
+            )
+        time.sleep(1)
+    return time.monotonic()
+
+
+def _measure_stall(driver, tables, partitions, per_partition=100):
+    """Times one batch on the current schema, then the same batch on a new schema.
+
+    Every task sees the new schema at once, so every task calls evolve-schema for every pipe it
+    writes to, and each call restarts that pipe. Returns (baseline_s, new_schema_s, records sent).
+    """
+    topics = [t.name for t in tables]
+    sent = 0
+    per_table = partitions * per_partition
+
+    def timed_batch(version):
+        nonlocal sent
+        started = time.monotonic()
+        sent += _send_batch(driver, topics, partitions, version, sent, per_partition)
+        return _wait_for_counts(tables, sent // len(tables)) - started
+
+    # The first batch opens the channels and evolves schema v0; neither is measured.
+    timed_batch(0)
+    baseline = timed_batch(0)
+    new_schema = timed_batch(1)
+    assert sent // len(tables) == 3 * per_table
+    return baseline, new_schema, sent
+
+
+@pytest.mark.pressure
+@pytest.mark.parametrize("tasks", [8, 16, 32, 64])
+def test_stall_vs_task_count(
+    tasks: int,
+    driver: KafkaDriver,
+    create_table: Callable,
+    jolokia,
+    create_custom_connector: Callable,
+):
+    """`tasks` tasks see one new schema at once.
+
+    Every task calls evolve-schema: the first call adds the column, the others find it present,
+    and each successful call restarts the pipe. Logs how much longer the new-schema batch takes
+    to land than the same batch on the old schema.
+    """
+    jolokia = require(jolokia, "--jmx")
+    table, connector = start(
+        driver,
+        create_table,
+        create_custom_connector,
+        f"evolve_schema_stall_{tasks}",
+        partitions=tasks,
+        **{"tasks.max": str(tasks)},
+    )
+
+    baseline, new_schema, sent = _measure_stall(driver, [table], tasks)
+    calls = jolokia.evolve_schema_counters(connector.name)["call-count"]
+    logger.info(
+        "%d tasks, one table: baseline %.1fs, new schema %.1fs, stall %.1fs, %d calls",
+        tasks,
+        baseline,
+        new_schema,
+        new_schema - baseline,
+        calls,
+    )
+
+    assert column_types(table)["F1"] == "NUMBER(10,0)"
+    assert not driver.get_failed_tasks(connector.name)
+    assert calls <= 2 * tasks  # one call per task per schema, two schemas
+    assert table.select_scalar('count(DISTINCT "ID")') == sent
+
+
+@pytest.mark.pressure
+def test_stall_with_many_tables(
+    driver: KafkaDriver,
+    create_table: Callable,
+    jolokia,
+    create_custom_connector: Callable,
+):
+    """Eight tables share four tasks, and every table gets a new schema at once.
+
+    Each task writes to a partition of every table, so it evolves eight pipes, one after
+    another, and each call restarts that pipe. Logs the stall as for one table.
+    """
+    jolokia = require(jolokia, "--jmx")
+    table_count, tasks = 8, 4
+    tables = [
+        create_table(f"evolve_schema_tables_{k}", columns=TABLE_COLUMNS)
+        for k in range(table_count)
+    ]
+    for table in tables:
+        driver.createTopics(table.name, partitionNum=tasks, replicationNum=1)
+    connector = create_custom_connector(
+        "evolve_schema_tables",
+        config(
+            **{"tasks.max": str(tasks), "topics": ",".join(t.name for t in tables)}
+        ),
+    )
+    driver.startConnectorWaitTime()
+
+    baseline, new_schema, sent = _measure_stall(driver, tables, tasks)
+    calls = jolokia.evolve_schema_counters(connector.name)["call-count"]
+    logger.info(
+        "%d tables on %d tasks: baseline %.1fs, new schema %.1fs, stall %.1fs, %d calls",
+        table_count,
+        tasks,
+        baseline,
+        new_schema,
+        new_schema - baseline,
+        calls,
+    )
+
+    for table in tables:
+        assert column_types(table)["F1"] == "NUMBER(10,0)"
+    assert not driver.get_failed_tasks(connector.name)
+    # One call per task per pipe per schema, two schemas.
+    assert calls <= 2 * tasks * table_count
+    assert sum(t.select_scalar('count(DISTINCT "ID")') for t in tables) == sent
 
 
 @pytest.mark.pressure
