@@ -820,6 +820,23 @@ class SnowpipeStreamingPartitionChannelTest {
   }
 
   @Test
+  void insertRecord_evolveSchemaPipeNotSupported_appendsRecord() {
+    SnowpipeStreamingPartitionChannel channel = createEvolveSchemaChannel();
+    // A user-defined pipe that selects its columns can't load new columns.
+    trackingClient.evolveSchemaFailure =
+        sdkError("SfApiUserError", 400, "ERR_EVOLVE_SCHEMA_PIPE_NOT_SUPPORTED");
+    channel.getChannel();
+
+    assertTrue(channel.insertRecord(buildStructRecord(0)));
+    assertTrue(channel.insertRecord(buildStructRecord(1)));
+
+    verify(mockErrorHandler, never()).handleError(any(), any());
+    // No more calls for the pipe after the first answer.
+    verify(trackingClient, times(1)).evolveSchema(any(), any(), eq(false));
+    verify(mockTaskMetrics, times(2)).markRecordsAppended(1L);
+  }
+
+  @Test
   void insertRecord_evolveSchemaUnexpectedFailure_failsWithoutAppending() {
     SnowpipeStreamingPartitionChannel channel = createEvolveSchemaChannel();
     trackingClient.evolveSchemaFailure = sdkError("InvalidRequest", 400, null);

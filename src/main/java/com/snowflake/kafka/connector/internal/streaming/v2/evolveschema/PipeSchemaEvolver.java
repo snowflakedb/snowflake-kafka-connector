@@ -65,6 +65,13 @@ public class PipeSchemaEvolver {
    */
   static final String ERR_CHANNEL_SCHEMA_EVOLUTION_PREFIX = "ERR_CHANNEL_SCHEMA_EVOLUTION_";
 
+  /**
+   * Snowflake's code for a pipe whose COPY doesn't load with {@code MATCH_BY_COLUMN_NAME}, for
+   * example a user-defined pipe that selects its columns in a transformation. Such a pipe wouldn't
+   * fill new columns.
+   */
+  static final String ERR_EVOLVE_SCHEMA_PIPE_NOT_SUPPORTED = "ERR_EVOLVE_SCHEMA_PIPE_NOT_SUPPORTED";
+
   private final LongSupplier nanoTime;
   private final Map<String, EvolvedSchemas> evolvedByPipe = new ConcurrentHashMap<>();
   // System.nanoTime() before which the evolver is off; 0 when it's on.
@@ -91,7 +98,12 @@ public class PipeSchemaEvolver {
      * The schema needs a call, but calls are paused after one ran out of retries; no call was made,
      * and the record should be redelivered.
      */
-    PAUSED
+    PAUSED,
+    /**
+     * Snowflake answered that the pipe doesn't support evolve-schema; the record should be appended
+     * as it is, and no more calls are made for the pipe until a channel on it opens again.
+     */
+    PIPE_NOT_SUPPORTED
   }
 
   public PipeSchemaEvolver() {
@@ -116,10 +128,10 @@ public class PipeSchemaEvolver {
 
   /**
    * Evolves {@code pipe}'s table to {@code columnSchema}, unless it was already evolved for {@code
-   * valueSchema}. Does nothing if {@code valueSchema} is not a struct, or while the evolver is off
-   * because evolve-schema was found to be off for the account. Makes no call, and returns {@link
-   * Result#PAUSED}, for a schema that needs one while calls are paused after one ran out of
-   * retries.
+   * valueSchema}. Does nothing if {@code valueSchema} is not a struct, while the evolver is off
+   * because evolve-schema was found to be off for the account, or once Snowflake answered that
+   * {@code pipe} doesn't support it. Makes no call, and returns {@link Result#PAUSED}, for a schema
+   * that needs one while calls are paused after one ran out of retries.
    *
    * @param client the SDK client for {@code pipe}
    * @param pipe pipe the record is appended to
@@ -130,6 +142,7 @@ public class PipeSchemaEvolver {
    *     column names the connector writes
    * @return what was done
    * @throws SFException if the call fails, other than because evolve-schema is off for the account
+   *     or the pipe doesn't support it
    */
   public Result evolveIfNeeded(
       SnowflakeStreamingIngestClient client,
@@ -144,7 +157,7 @@ public class PipeSchemaEvolver {
     EvolvedSchemas evolved = evolvedByPipe.computeIfAbsent(pipe, p -> new EvolvedSchemas());
     synchronized (evolved) {
       // Converters reuse Schema instances, so the identity check skips hashing on most records.
-      if (isOff() || valueSchema == evolved.last) {
+      if (isOff() || evolved.pipeNotSupported || valueSchema == evolved.last) {
         return Result.NOT_NEEDED;
       }
       SFException rejection = evolved.rejected.get(valueSchema);
@@ -174,6 +187,15 @@ public class PipeSchemaEvolver {
           }
           // Snowflake answered, so it isn't an outage.
           consecutiveRetriesExhausted.set(0);
+          if (isPipeNotSupported(e)) {
+            evolved.pipeNotSupported = true;
+            LOGGER.warn(
+                "Pipe {} doesn't support evolve-schema; records are appended without it until a"
+                    + " channel on the pipe opens again: {}",
+                pipe,
+                e.getMessage());
+            return Result.PIPE_NOT_SUPPORTED;
+          }
           if (isRejectionOfTheSchema(e)) {
             if (evolved.rejected.size() >= MAX_SCHEMAS_PER_PIPE) {
               evolved.rejected.clear();
@@ -215,9 +237,9 @@ public class PipeSchemaEvolver {
   }
 
   /**
-   * Forgets the schemas evolved for {@code pipe}, and those Snowflake rejected, so the next record
-   * of each schema evolves the table again. Called when a channel opens or reopens: the table may
-   * have been dropped and recreated.
+   * Forgets the schemas evolved for {@code pipe}, those Snowflake rejected, and whether the pipe
+   * supports evolve-schema, so the next record of each schema evolves the table again. Called when a
+   * channel opens or reopens: the table or pipe may have been dropped and recreated.
    */
   public void forgetPipe(String pipe) {
     evolvedByPipe.remove(pipe);
@@ -234,6 +256,11 @@ public class PipeSchemaEvolver {
         && code != null
         && (code.equals(ERR_EVOLVE_SCHEMA_INVALID_SCHEMA)
             || code.startsWith(ERR_CHANNEL_SCHEMA_EVOLUTION_PREFIX));
+  }
+
+  private static boolean isPipeNotSupported(SFException e) {
+    return SF_API_USER_ERROR.equals(e.getErrorCodeName())
+        && ERR_EVOLVE_SCHEMA_PIPE_NOT_SUPPORTED.equals(e.getSnowflakeErrorCode());
   }
 
   /**
@@ -272,5 +299,7 @@ public class PipeSchemaEvolver {
     private final Set<Schema> schemas = new HashSet<>();
     private final Map<Schema, SFException> rejected = new HashMap<>();
     private Schema last;
+    // Snowflake answered that the pipe doesn't support evolve-schema.
+    private boolean pipeNotSupported;
   }
 }

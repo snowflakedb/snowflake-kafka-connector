@@ -320,7 +320,8 @@ public class SnowpipeStreamingPartitionChannel implements TopicPartitionChannel 
   /**
    * Evolves the pipe's table to {@code record}'s schema. A request Snowflake declines ({@code
    * SfApiUserError}: an invalid schema, or a pipe, table, or channel it can't find) sends the
-   * record to the error handler. A client-invalid error reopens the channel, which recreates the
+   * record to the error handler, except for a pipe that doesn't support evolve-schema, whose
+   * records are appended as they are. A client-invalid error reopens the channel, which recreates the
    * client. Exhausted retries leave the record for redelivery and pause calls for the task's other
    * channels, so a Snowflake outage costs one blocking call per pause; after {@link
    * PipeSchemaEvolver#MAX_CONSECUTIVE_RETRIES_EXHAUSTED} in a row the task fails. Any other failure
