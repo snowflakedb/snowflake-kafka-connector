@@ -311,6 +311,24 @@ public class InternalUtilsTest {
   }
 
   @Test
+  public void parseJdbcPropertiesMapErrorNamesTheJdbcMapSetting() {
+    SinkTaskConfig config =
+        SinkTaskConfigTestBuilder.builder()
+            .connectorName("test")
+            .taskId("0")
+            .jdbcMap("a:b,password-without-colon")
+            .build();
+
+    SnowflakeKafkaConnectorException e =
+        assertThrows(
+            SnowflakeKafkaConnectorException.class,
+            () -> InternalUtils.parseJdbcPropertiesMap(config));
+
+    assertTrue(e.getMessage().contains("snowflake.jdbc.map: entry 2 (of 2, split on ',')"));
+    assertFalse(e.getMessage().contains("password-without-colon"));
+  }
+
+  @Test
   public void makeJdbcDriverProperties_setsAllFields() {
     String pemKey = Base64.getEncoder().encodeToString(TestUtils.generatePrivateKey().getEncoded());
     SnowflakeURL url = new SnowflakeURL("https://testaccount.snowflakecomputing.com:443");

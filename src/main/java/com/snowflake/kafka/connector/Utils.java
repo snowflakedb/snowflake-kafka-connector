@@ -354,24 +354,70 @@ public class Utils {
   /**
    * Convert a Comma separated key value pairs into a Map
    *
+   * <p>A malformed entry is reported by its position only. The entry text is never put in the
+   * exception because it may hold secrets (for example a JDBC map value) or line breaks that forge
+   * log lines.
+   *
+   * @param settingName name of the connector config the input came from, used in the error
    * @param input Provided in KC config
    * @return Map
+   * @throws SnowflakeKafkaConnectorException (ERROR_0030) if an entry is not {@code key:value}
    */
-  public static Map<String, String> parseCommaSeparatedKeyValuePairs(String input) {
+  public static Map<String, String> parseCommaSeparatedKeyValuePairs(
+      String settingName, String input) {
     Map<String, String> pairs = new HashMap<>();
-    for (String str : input.split(",")) {
-      String[] tt = str.split(":");
+    String[] entries = input.split(",");
+    for (int i = 0; i < entries.length; i++) {
+      String[] tt = entries[i].split(":");
 
       if (tt.length != 2 || tt[0].trim().isEmpty() || tt[1].trim().isEmpty()) {
-        LOGGER.error(
-            "Invalid {} config format: {}",
-            KafkaConnectorConfigParams.SNOWFLAKE_STREAMING_CLIENT_PROVIDER_OVERRIDE_MAP,
-            input);
-        throw SnowflakeErrors.ERROR_0030.getException();
+        throw SnowflakeErrors.ERROR_0030.getException(
+            String.format(
+                "%s: entry %d (of %d, split on ',') is not in key:value form. Expected"
+                    + " comma-separated pairs such as k1:v1,k2:v2 with exactly one ':' per entry"
+                    + " and a non-empty key and value",
+                settingName, i + 1, entries.length));
       }
       pairs.put(tt[0].trim(), tt[1].trim());
     }
     return pairs;
+  }
+
+  /**
+   * Makes a user-supplied string safe to write to a single log line. Line breaks, carriage returns
+   * and tabs become {@code \n}, {@code \r} and {@code \t}, other control characters become a hex
+   * escape, and a backslash is doubled so an escaped character cannot be confused with a literal
+   * backslash followed by a letter.
+   */
+  public static String escapeControlCharacters(String value) {
+    if (value == null) {
+      return null;
+    }
+    StringBuilder sb = new StringBuilder(value.length());
+    for (int i = 0; i < value.length(); i++) {
+      char c = value.charAt(i);
+      switch (c) {
+        case '\\':
+          sb.append("\\\\");
+          break;
+        case '\n':
+          sb.append("\\n");
+          break;
+        case '\r':
+          sb.append("\\r");
+          break;
+        case '\t':
+          sb.append("\\t");
+          break;
+        default:
+          if (Character.isISOControl(c)) {
+            sb.append(String.format("\\u%04x", (int) c));
+          } else {
+            sb.append(c);
+          }
+      }
+    }
+    return sb.toString();
   }
 
   static final String[] loginPropList = {
@@ -444,7 +490,8 @@ public class Utils {
 
   public static String formatString(String format, Object... vars) {
     for (int i = 0; i < vars.length; i++) {
-      format = format.replaceFirst("\\{}", Objects.toString(vars[i]).replaceAll("\\$", "\\\\\\$"));
+      // quoteReplacement keeps both '$' and '\\' in the argument literal.
+      format = format.replaceFirst("\\{}", Matcher.quoteReplacement(Objects.toString(vars[i])));
     }
     return format;
   }
