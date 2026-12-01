@@ -1,6 +1,7 @@
 package com.snowflake.kafka.connector.records;
 
 import io.confluent.kafka.schemaregistry.ParsedSchema;
+import io.confluent.kafka.schemaregistry.SchemaProvider;
 import io.confluent.kafka.schemaregistry.client.SchemaRegistryClient;
 import io.confluent.kafka.schemaregistry.client.rest.entities.RuleMode;
 import io.confluent.kafka.serializers.AbstractKafkaSchemaSerDeConfig;
@@ -33,6 +34,18 @@ import org.apache.kafka.connect.storage.Converter;
  * Contracts rules attached to the writer schema, such as validation or field encryption, are never
  * run. Schema Registry connection, authentication, and TLS settings are the standard Confluent
  * deserializer properties.
+ *
+ * <p>Differences from Kafka Connector v3, which decoded with Avro 1.11:
+ *
+ * <ul>
+ *   <li>Schemas that use a named type before its definition, or a union field default that is not
+ *       of the first branch's type, are accepted instead of rejected.
+ *   <li>A map whose keys are different invalid UTF-8 byte sequences that decode to the same string
+ *       keeps one of the values, and which one can differ.
+ *   <li>An array or map block count of {@code Long.MIN_VALUE} is accepted instead of rejected.
+ *   <li>A null value payload is returned as {@link SchemaAndValue#NULL}, so {@code
+ *       behavior.on.null.values} decides whether a row is written.
+ * </ul>
  *
  * <p>Every record that can't be converted, including one that fails because Schema Registry is
  * unreachable or rejects the credentials, throws {@link DataException}. Kafka Connect then fails
@@ -200,6 +213,12 @@ public final class V3SnowpipeAvroConverter implements Converter, Closeable {
     }
 
     @Override
+    protected void configureClientProperties(
+        AbstractKafkaSchemaSerDeConfig config, SchemaProvider provider) {
+      super.configureClientProperties(config, new V3SnowpipeAvroSchemas.Provider());
+    }
+
+    @Override
     protected Object executeRules(
         String subject,
         String topic,
@@ -230,7 +249,7 @@ public final class V3SnowpipeAvroConverter implements Converter, Closeable {
     }
     Schema parsed;
     try {
-      parsed = new Schema.Parser().parse((String) configured);
+      parsed = V3SnowpipeAvroSchemas.parse((String) configured);
     } catch (AvroRuntimeException e) {
       ConfigException error =
           new ConfigException(
@@ -238,9 +257,17 @@ public final class V3SnowpipeAvroConverter implements Converter, Closeable {
       error.initCause(e);
       throw error;
     }
-    if (parsed.getType() != Schema.Type.RECORD) {
-      throw new ConfigException(READER_SCHEMA_CONFIG, configured, "must be an Avro record schema");
+    if (!isRecordOrUnionWithRecord(parsed)) {
+      throw new ConfigException(
+          READER_SCHEMA_CONFIG, configured, "must be an Avro record schema or a union with one");
     }
     return parsed;
+  }
+
+  private static boolean isRecordOrUnionWithRecord(Schema schema) {
+    if (schema.getType() == Schema.Type.UNION) {
+      return schema.getTypes().stream().anyMatch(branch -> branch.getType() == Schema.Type.RECORD);
+    }
+    return schema.getType() == Schema.Type.RECORD;
   }
 }

@@ -7,7 +7,6 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.snowflake.ingest.streaming.SdkRowSerializer;
 import io.confluent.kafka.schemaregistry.ParsedSchema;
-import io.confluent.kafka.schemaregistry.avro.AvroSchema;
 import io.confluent.kafka.schemaregistry.client.MockSchemaRegistryClient;
 import java.io.BufferedReader;
 import java.io.InputStream;
@@ -49,12 +48,12 @@ class V3SnowpipeAvroGoldenTest {
         new MockSchemaRegistryClient() {
           @Override
           public ParsedSchema getSchemaById(int id) {
-            return new AvroSchema(schemas.get(id));
+            return new V3SnowpipeAvroSchemas.LenientAvroSchema(schemas.get(id));
           }
 
           @Override
           public ParsedSchema getSchemaBySubjectAndId(String subject, int id) {
-            return new AvroSchema(schemas.get(id));
+            return new V3SnowpipeAvroSchemas.LenientAvroSchema(schemas.get(id));
           }
         };
     Map<String, V3SnowpipeAvroConverter> converters = new HashMap<>();
