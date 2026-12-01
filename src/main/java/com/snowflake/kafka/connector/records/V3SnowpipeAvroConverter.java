@@ -146,13 +146,13 @@ public final class V3SnowpipeAvroConverter implements Converter, Closeable {
           "Expected an Avro record for topic " + topic + " but got " + datum.getClass().getName());
     }
     GenericRecord record = (GenericRecord) datum;
-    V3SnowpipeAvroRecord converted = new V3SnowpipeAvroRecord(schemaId(value));
     try {
+      V3SnowpipeAvroRecord converted = new V3SnowpipeAvroRecord(schemaId(value));
       V3SnowpipeAvroValueMapper.putFields(record.getSchema(), record, converted);
+      return new SchemaAndValue(null, converted);
     } catch (RuntimeException | StackOverflowError e) {
       throw new DataException("Failed to convert Avro record for topic " + topic, e);
     }
-    return new SchemaAndValue(null, converted);
   }
 
   /** The writer schema id in a Confluent-framed payload the deserializer has accepted. */

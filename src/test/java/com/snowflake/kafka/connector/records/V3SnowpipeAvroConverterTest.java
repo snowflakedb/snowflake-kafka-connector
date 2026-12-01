@@ -348,10 +348,6 @@ class V3SnowpipeAvroConverterTest {
                 "k", ByteBuffer.wrap(new byte[] {0, 10, (byte) 0x80, (byte) 0xe9}))));
   }
 
-  /**
-   * Decimals with scale 0 render without a fraction in Avro's JSON, so KC v3 stored them as exact
-   * JSON integers rather than doubles.
-   */
   /** {@code RECORD_CONTENT} captured verbatim from the KC v3.5.7 {@code SnowflakeAvroConverter}. */
   @ParameterizedTest(name = "{0}")
   @MethodSource("kc3GoldenRecords")
