@@ -11,6 +11,7 @@ import com.snowflake.kafka.connector.ConnectorConfigTools;
 import com.snowflake.kafka.connector.Constants.KafkaConnectorConfigParams;
 import com.snowflake.kafka.connector.Utils;
 import com.snowflake.kafka.connector.internal.spcs.SpcsEnvironment;
+import com.snowflake.kafka.connector.records.V3SnowpipeAvroConverter;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
@@ -102,7 +103,11 @@ public class DefaultStreamingConfigValidator implements StreamingConfigValidator
     if (schematizationEnabled
         && inputConfig.get(VALUE_CONVERTER) != null
         && (inputConfig.get(VALUE_CONVERTER).contains(STRING_CONVERTER_KEYWORD)
-            || inputConfig.get(VALUE_CONVERTER).contains(BYTE_ARRAY_CONVERTER_KEYWORD))) {
+            || inputConfig.get(VALUE_CONVERTER).contains(BYTE_ARRAY_CONVERTER_KEYWORD)
+            || inputConfig
+                .get(VALUE_CONVERTER)
+                .trim()
+                .equals(V3SnowpipeAvroConverter.class.getName()))) {
       invalidParams.put(
           inputConfig.get(VALUE_CONVERTER),
           Utils.formatString(
