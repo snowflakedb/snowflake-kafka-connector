@@ -61,10 +61,7 @@ enum NoopTaskMetrics implements TaskMetrics {
   public void incBackpressureRewindCount() {}
 
   @Override
-  public void incInflightCapWaitCount() {}
-
-  @Override
-  public void incInflightCapRewindCount() {}
+  public void incInflightCapPauseCount() {}
 
   @Override
   public void markPutRecords(long count) {}

@@ -86,11 +86,11 @@ public class SnowflakeSinkServiceV2 implements SnowflakeSinkService {
   /** Longest stretch of consecutive unavailable inflight reads before the task fails. */
   static final Duration MAX_INFLIGHT_USAGE_UNAVAILABLE = Duration.ofMinutes(5);
 
-  /** How often a capped put re-reads the task inflight usage. */
-  static final Duration INFLIGHT_RECHECK_INTERVAL = Duration.ofMillis(100);
-
-  /** Longest a put waits for the task inflight usage to drop before rewinding its batch. */
-  static final Duration MAX_INFLIGHT_WAIT_PER_PUT = Duration.ofSeconds(1);
+  /**
+   * Longest Kafka Connect waits before the next poll while the task's partitions are paused for the
+   * inflight cap. Each poll then ends in a put that re-reads the inflight usage.
+   */
+  static final long INFLIGHT_PAUSED_POLL_TIMEOUT_MS = 100;
 
   /**
    * A run of unavailable inflight reads ends after this long without a failed read, so an idle
@@ -103,8 +103,6 @@ public class SnowflakeSinkServiceV2 implements SnowflakeSinkService {
 
   @VisibleForTesting Clock clock = Clock.systemUTC();
 
-  @VisibleForTesting Sleeper sleeper = duration -> Thread.sleep(duration.toMillis());
-
   /** When the last unavailable inflight read was logged at ERROR. */
   private Instant lastInflightUnavailableLog = Instant.MIN;
 
@@ -112,16 +110,13 @@ public class SnowflakeSinkServiceV2 implements SnowflakeSinkService {
   private Instant lastInflightCapLog = Instant.MIN;
 
   /**
-   * Partitions this task may have appended to since their channel's inflight usage was last read.
-   * Used only on the task thread.
+   * The partitions this task paused because its inflight usage reached a cap. Empty while the task
+   * is not paused. Used only on the task thread.
    */
-  private final Set<TopicPartition> appendedSinceInflightRead = new HashSet<>();
+  private final Set<TopicPartition> inflightPausedPartitions = new HashSet<>();
 
-  /** Times the task became capped since the last WARN. */
-  private long inflightCapTripsSinceLog = 0;
-
-  /** Whether the last task inflight cap check found a cap reached or the usage unavailable. */
-  private boolean taskInflightCapped = false;
+  /** Times the task paused for the inflight cap since the last WARN. */
+  private long inflightCapPausesSinceLog = 0;
 
   /** First of the current run of unavailable inflight reads, or null after a readable one. */
   private Instant inflightUnavailableSince = null;
@@ -346,6 +341,19 @@ public class SnowflakeSinkServiceV2 implements SnowflakeSinkService {
     }
 
     channelManager.startPartitions(partitions, tableToPipeMapping);
+
+    if (!inflightPausedPartitions.isEmpty()) {
+      // The task is paused for the inflight cap: the new partitions must not deliver records
+      // before the next check, which Connect runs within the poll timeout set here.
+      Set<TopicPartition> toPause = new HashSet<>(partitions);
+      toPause.retainAll(sinkTaskContext.assignment());
+      toPause.removeAll(inflightPausedPartitions);
+      if (!toPause.isEmpty()) {
+        sinkTaskContext.pause(toPause.toArray(new TopicPartition[0]));
+        inflightPausedPartitions.addAll(toPause);
+      }
+      sinkTaskContext.timeout(INFLIGHT_PAUSED_POLL_TIMEOUT_MS);
+    }
   }
 
   @VisibleForTesting
@@ -518,30 +526,10 @@ public class SnowflakeSinkServiceV2 implements SnowflakeSinkService {
     // If still in cooldown from a recent backpressure event, treat all partitions as
     // backpressured so we skip the entire batch and give the SDK time to drain.
     boolean skipAllPartitions = false;
-    boolean inflightCapRewind = false;
     if (clock.instant().isBefore(backpressureUntil)) {
       LOGGER.debug(
           "Backpressure cooldown active until {}. Skipping entire batch.", backpressureUntil);
       skipAllPartitions = true;
-    }
-
-    // Task-level caps, checked before any record of this batch is appended. Every appendRow of
-    // this task runs below on this thread and the SDK gauges include its appends at once, so per
-    // task the summed inflight usage can exceed a cap by at most this one batch. While capped the
-    // task thread waits for usage to drop, and only rewinds the whole batch if it does not drop
-    // within MAX_INFLIGHT_WAIT_PER_PUT, which bounds Kafka refetches to one per wait.
-    if (!skipAllPartitions
-        && !records.isEmpty()
-        && (taskConfig.getMaxTaskInflightRows() > 0 || taskConfig.getMaxTaskInflightBytes() > 0)
-        && !awaitTaskInflightCapacity()) {
-      taskMetrics.incInflightCapRewindCount();
-      skipAllPartitions = true;
-      inflightCapRewind = true;
-    }
-    if (!skipAllPartitions
-        && (taskConfig.getMaxTaskInflightRows() > 0 || taskConfig.getMaxTaskInflightBytes() > 0)) {
-      // The next cap check reads these channels again, since this batch may append to them.
-      appendedSinceInflightRead.addAll(partitions);
     }
 
     boolean newBackpressure = false;
@@ -626,14 +614,11 @@ public class SnowflakeSinkServiceV2 implements SnowflakeSinkService {
                 + assignment
                 + ")");
       }
-      if (inflightCapRewind) {
-        // Throttling rewinds about once a second while capped, and the cap WARN reports them.
-        LOGGER.debug("Rewinding offsets for skipped partitions: {}", offsetsToRewindTo);
-      } else {
-        LOGGER.info("Rewinding offsets for skipped partitions: {}", offsetsToRewindTo);
-      }
+      LOGGER.info("Rewinding offsets for skipped partitions: {}", offsetsToRewindTo);
       sinkTaskContext.offset(offsetsToRewindTo);
     }
+
+    applyTaskInflightCap(assignment, partitions);
   }
 
   private static boolean reachesCap(InflightUsage usage, long maxRows, long maxBytes) {
@@ -641,101 +626,121 @@ public class SnowflakeSinkServiceV2 implements SnowflakeSinkService {
         || (maxBytes > 0 && usage.getBytes() >= maxBytes);
   }
 
-  /** Sleeps the calling thread. */
-  @FunctionalInterface
-  interface Sleeper {
-    void sleep(Duration duration) throws InterruptedException;
+  /**
+   * Pauses or resumes this task's partitions according to its summed inflight usage, at the end of
+   * every put that carried records and of every put while paused.
+   *
+   * <p>While under both caps the check reads only the channels of {@code appended}, plus every
+   * channel when the result reaches a cap. At or over a cap, or when the usage cannot be read, it
+   * pauses every assigned partition this task has not paused yet, and asks Kafka Connect to poll
+   * again within {@link #INFLIGHT_PAUSED_POLL_TIMEOUT_MS}. Connect then delivers no records for the
+   * paused partitions and calls put with an empty batch, which reads every channel again, and
+   * resumes the paused partitions that are still assigned once the usage is under both caps.
+   *
+   * <p>Records are appended before the check, so a task can exceed a cap by at most one batch.
+   */
+  private void applyTaskInflightCap(Set<TopicPartition> assignment, Set<TopicPartition> appended) {
+    long maxRows = taskConfig.getMaxTaskInflightRows();
+    long maxBytes = taskConfig.getMaxTaskInflightBytes();
+    if (maxRows <= 0 && maxBytes <= 0) {
+      return;
+    }
+    boolean wasPaused = !inflightPausedPartitions.isEmpty();
+    if (appended.isEmpty() && !wasPaused) {
+      return;
+    }
+
+    InflightUsage usage = null;
+    boolean capped;
+    try {
+      usage = readTaskInflightUsage(wasPaused ? null : appended, maxRows, maxBytes);
+      capped = reachesCap(usage, maxRows, maxBytes);
+    } catch (InflightUsageUnavailableException e) {
+      capped = true;
+    }
+
+    if (capped) {
+      Set<TopicPartition> toPause = new HashSet<>(assignment);
+      toPause.removeAll(inflightPausedPartitions);
+      if (!toPause.isEmpty()) {
+        sinkTaskContext.pause(toPause.toArray(new TopicPartition[0]));
+        inflightPausedPartitions.addAll(toPause);
+      }
+      if (!wasPaused) {
+        taskMetrics.incInflightCapPauseCount();
+        logInflightCapPause(usage, maxRows, maxBytes, toPause.size());
+      }
+      // Connect forgets this timeout when it polls, so it is asked for again on every put.
+      sinkTaskContext.timeout(INFLIGHT_PAUSED_POLL_TIMEOUT_MS);
+    } else if (wasPaused) {
+      resumeInflightPausedPartitions(assignment);
+    }
   }
 
-  /**
-   * Waits until this task's inflight usage is under both caps, re-checking every {@link
-   * #INFLIGHT_RECHECK_INTERVAL} for at most {@link #MAX_INFLIGHT_WAIT_PER_PUT}. Unreadable usage
-   * counts as capped.
-   *
-   * @return true if usage is under both caps, false if still capped after the wait or interrupted
-   *     (the interrupt flag is restored)
-   */
-  private boolean awaitTaskInflightCapacity() {
-    Instant deadline = clock.instant().plus(MAX_INFLIGHT_WAIT_PER_PUT);
-    boolean waited = false;
-    while (true) {
-      boolean capped;
-      try {
-        capped = taskInflightCapReached();
-      } catch (InflightUsageUnavailableException e) {
-        capped = true;
-      }
-      if (!capped) {
-        return true;
-      }
-      if (!waited) {
-        waited = true;
-        taskMetrics.incInflightCapWaitCount();
-      }
-      if (!clock.instant().isBefore(deadline)) {
-        return false;
-      }
-      try {
-        sleeper.sleep(INFLIGHT_RECHECK_INTERVAL);
-      } catch (InterruptedException e) {
-        Thread.currentThread().interrupt();
-        return false;
-      }
+  /** Resumes the partitions this task paused that are still assigned to it. */
+  private void resumeInflightPausedPartitions(Set<TopicPartition> assignment) {
+    Set<TopicPartition> toResume = new HashSet<>(inflightPausedPartitions);
+    toResume.retainAll(assignment);
+    inflightPausedPartitions.clear();
+    if (!toResume.isEmpty()) {
+      sinkTaskContext.resume(toResume.toArray(new TopicPartition[0]));
     }
   }
 
   /**
-   * Whether this task's summed inflight rows or bytes are at or above a configured cap. A cap of 0
-   * is disabled. Logs WARN at most once per {@link #INFLIGHT_LOG_INTERVAL} while the task keeps
-   * hitting a cap.
+   * The task's summed inflight rows and bytes. Reads only the channels of {@code appended} when it
+   * is given and the sum stays under both caps, and every channel otherwise.
    *
-   * @throws InflightUsageUnavailableException if the usage cannot be read, after marking the task
-   *     capped
+   * @throws InflightUsageUnavailableException if the usage cannot be read, after recording it
    * @throws ConnectException if the usage has been unavailable, with no gap of {@link
    *     #INFLIGHT_UNAVAILABLE_STRETCH_GAP} between failed reads, for longer than {@link
    *     #MAX_INFLIGHT_USAGE_UNAVAILABLE}
    */
-  private boolean taskInflightCapReached() {
-    long maxRows = taskConfig.getMaxTaskInflightRows();
-    long maxBytes = taskConfig.getMaxTaskInflightBytes();
+  private InflightUsage readTaskInflightUsage(
+      Set<TopicPartition> appended, long maxRows, long maxBytes) {
     final InflightUsage usage;
     try {
-      InflightUsage cached =
-          channelManager.sumInflightUsageReadingAppended(appendedSinceInflightRead);
-      appendedSinceInflightRead.clear();
-      // Acknowledgements since a channel's last read can only lower its usage, so a cached sum
-      // under both caps proves the true sum is under them. A cached sum at a cap is decided on a
-      // read of every channel.
-      usage = reachesCap(cached, maxRows, maxBytes) ? channelManager.sumInflightUsage() : cached;
+      if (appended == null) {
+        usage = channelManager.sumInflightUsage();
+      } else {
+        // Acknowledgements since a channel's last read can only lower its usage, so a cached sum
+        // under both caps proves the true sum is under them. A cached sum at a cap is decided on a
+        // read of every channel. A failed read pauses the task, and a paused task reads every
+        // channel, so no channel is left unread.
+        InflightUsage cached = channelManager.sumInflightUsageReadingAppended(appended);
+        usage = reachesCap(cached, maxRows, maxBytes) ? channelManager.sumInflightUsage() : cached;
+      }
     } catch (InflightUsageUnavailableException e) {
       recordInflightUnavailable(e, maxRows, maxBytes);
-      taskInflightCapped = true;
       throw e;
     }
     inflightUnavailableSince = null;
     inflightUnavailableLast = null;
-    if (reachesCap(usage, maxRows, maxBytes)) {
-      if (!taskInflightCapped) {
-        inflightCapTripsSinceLog++;
-        Instant now = clock.instant();
-        if (!now.isBefore(lastInflightCapLog.plus(INFLIGHT_LOG_INTERVAL))) {
-          LOGGER.warn(
-              "Task inflight cap reached, pausing appends: rows {} (cap {}), bytes {} (cap {})."
-                  + " Reached {} times since the last report.",
-              usage.getRows(),
-              maxRows,
-              usage.getBytes(),
-              maxBytes,
-              inflightCapTripsSinceLog);
-          lastInflightCapLog = now;
-          inflightCapTripsSinceLog = 0;
-        }
-      }
-      taskInflightCapped = true;
-      return true;
+    return usage;
+  }
+
+  /** Logs WARN at most once per {@link #INFLIGHT_LOG_INTERVAL} while the task keeps pausing. */
+  private void logInflightCapPause(
+      InflightUsage usage, long maxRows, long maxBytes, int pausedPartitionCount) {
+    inflightCapPausesSinceLog++;
+    if (usage == null) {
+      // The ERROR for unreadable usage already reports this pause.
+      return;
     }
-    taskInflightCapped = false;
-    return false;
+    Instant now = clock.instant();
+    if (!now.isBefore(lastInflightCapLog.plus(INFLIGHT_LOG_INTERVAL))) {
+      LOGGER.warn(
+          "Task inflight cap reached, pausing {} partitions: rows {} (cap {}), bytes {} (cap {})."
+              + " Paused {} times since the last report.",
+          pausedPartitionCount,
+          usage.getRows(),
+          maxRows,
+          usage.getBytes(),
+          maxBytes,
+          inflightCapPausesSinceLog);
+      lastInflightCapLog = now;
+      inflightCapPausesSinceLog = 0;
+    }
   }
 
   private void recordInflightUnavailable(
@@ -895,7 +900,7 @@ public class SnowflakeSinkServiceV2 implements SnowflakeSinkService {
 
   @Override
   public void closeAll() {
-    appendedSinceInflightRead.clear();
+    inflightPausedPartitions.clear();
     channelManager.closeAll();
   }
 
@@ -913,7 +918,15 @@ public class SnowflakeSinkServiceV2 implements SnowflakeSinkService {
    */
   @Override
   public void close(Collection<TopicPartition> partitions) {
-    appendedSinceInflightRead.removeAll(partitions);
+    // Kafka Connect keeps a paused partition paused when a rebalance assigns it again. Resume the
+    // revoked partitions this task paused while they are still assigned, then forget them.
+    Set<TopicPartition> toResume = new HashSet<>(inflightPausedPartitions);
+    toResume.retainAll(partitions);
+    inflightPausedPartitions.removeAll(partitions);
+    toResume.retainAll(sinkTaskContext.assignment());
+    if (!toResume.isEmpty()) {
+      sinkTaskContext.resume(toResume.toArray(new TopicPartition[0]));
+    }
     channelManager.close(partitions);
   }
 

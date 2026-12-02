@@ -459,16 +459,24 @@ public class PartitionChannelManager {
   /**
    * Inflight rows and bytes summed across every channel owned by this task, including channels on
    * different SDK clients (different pipes). Reads every channel, and resets the usage that {@link
-   * #sumInflightUsageReadingAppended} sums to what this read found.
+   * #sumInflightUsageReadingAppended} sums to what this read found. If a channel cannot be read,
+   * the usage kept from earlier reads is left as it was.
    */
   public synchronized InflightUsage sumInflightUsage() {
-    lastReadUsage.clear();
-    lastReadRows = 0;
-    lastReadBytes = 0;
+    Map<TopicPartitionChannel, InflightUsage> reads = new IdentityHashMap<>();
+    long rows = 0;
+    long bytes = 0;
     for (TopicPartitionChannel channel : partitionChannels.values()) {
-      recordRead(channel, channel.getInflightUsage());
+      InflightUsage usage = channel.getInflightUsage();
+      reads.put(channel, usage);
+      rows += usage.getRows();
+      bytes += usage.getBytes();
     }
-    return new InflightUsage(lastReadRows, lastReadBytes);
+    lastReadUsage.clear();
+    lastReadUsage.putAll(reads);
+    lastReadRows = rows;
+    lastReadBytes = bytes;
+    return new InflightUsage(rows, bytes);
   }
 
   /**

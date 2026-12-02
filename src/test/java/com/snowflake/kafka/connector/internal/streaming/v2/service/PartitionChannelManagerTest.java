@@ -152,6 +152,26 @@ class PartitionChannelManagerTest {
   }
 
   @Test
+  void failedFullReadKeepsTheLastReads() {
+    TopicPartition tp0 = new TopicPartition(TOPIC, 0);
+    TopicPartition tp1 = new TopicPartition(TOPIC, 1);
+    startPartitions(tp0, tp1);
+    InflightUsageUnavailableException failure =
+        new InflightUsageUnavailableException("read", new IllegalStateException("cause"));
+    when(createdChannels.get(tp0).getInflightUsage()).thenReturn(new InflightUsage(4, 40));
+    when(createdChannels.get(tp1).getInflightUsage())
+        .thenReturn(new InflightUsage(2, 20))
+        .thenThrow(failure);
+    manager.sumInflightUsageReadingAppended(Set.of(tp0, tp1));
+
+    assertThrows(InflightUsageUnavailableException.class, manager::sumInflightUsage);
+
+    // tp0 was read again by the failed full read, but the totals are still those of the last
+    // successful read, not a partial sum.
+    assertEquals(new InflightUsage(6, 60), manager.sumInflightUsageReadingAppended(Set.of()));
+  }
+
+  @Test
   void readingAppendedPropagatesReadFailureOfAnAppendedChannel() {
     TopicPartition tp0 = new TopicPartition(TOPIC, 0);
     startPartitions(tp0);

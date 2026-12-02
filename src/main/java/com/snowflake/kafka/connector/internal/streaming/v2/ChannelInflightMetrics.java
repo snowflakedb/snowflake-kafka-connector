@@ -17,8 +17,8 @@ import org.apache.kafka.connect.errors.ConnectException;
  * <p>Contract of the SDK reader: a read includes everything this task has appended to the channel
  * instance, and reflects Snowflake acknowledgements within about 100 ms, or throws {@link
  * IllegalStateException} when no current value exists. A late acknowledgement can only overstate
- * usage. A limit checked against these values before appending can therefore be exceeded by at most
- * what is appended after the check.
+ * usage. A limit checked against these values after appending a batch can therefore be exceeded by
+ * at most that batch.
  */
 public final class ChannelInflightMetrics {
 
