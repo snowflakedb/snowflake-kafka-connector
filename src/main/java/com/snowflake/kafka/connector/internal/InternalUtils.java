@@ -2,6 +2,7 @@ package com.snowflake.kafka.connector.internal;
 
 import static org.apache.commons.lang3.StringUtils.isBlank;
 
+import com.snowflake.kafka.connector.Constants.KafkaConnectorConfigParams;
 import com.snowflake.kafka.connector.Utils;
 import com.snowflake.kafka.connector.config.AuthenticatorType;
 import com.snowflake.kafka.connector.config.ProxyConfig;
@@ -33,6 +34,7 @@ public class InternalUtils {
   static final String JDBC_WAREHOUSE = "warehouse"; // for test only
   static final String JDBC_TOKEN = JdbcPropertyKeys.TOKEN;
   static final String JDBC_QUERY_RESULT_FORMAT = "JDBC_QUERY_RESULT_FORMAT";
+  static final String JDBC_MULTI_STATEMENT_COUNT = "MULTI_STATEMENT_COUNT";
   // internal parameters
 
   private static final KCLogger LOGGER = new KCLogger(InternalUtils.class.getName());
@@ -125,7 +127,7 @@ public class InternalUtils {
                 oauthClientSecret,
                 config.getOauthRefreshToken(),
                 resolveOauthScope(config),
-                config.getProxyConfig()));
+                jdbcHttpClientProperties(config)));
         break;
       case SNOWFLAKE_JWT:
         properties.put(JdbcPropertyKeys.AUTHENTICATOR, SNOWFLAKE_JWT);
@@ -163,6 +165,9 @@ public class InternalUtils {
     properties.put(JDBC_SESSION_KEEP_ALIVE, "true");
     // SNOW-989387 - Set query resultset format to JSON as a workaround
     properties.put(JDBC_QUERY_RESULT_FORMAT, "json");
+    // Every connector query is a single statement. Pinning the session to one statement per call
+    // makes the server reject stacked statements, and overrides any user or account default.
+    properties.put(JDBC_MULTI_STATEMENT_COUNT, "1");
     properties.put(JdbcPropertyKeys.ALLOW_UNDERSCORES_IN_HOST, "true");
 
     if (!properties.containsKey(JDBC_SCHEMA)) {
@@ -252,12 +257,25 @@ public class InternalUtils {
     return properties;
   }
 
+  /**
+   * The properties the JDBC connection gets that decide how the driver reaches the network: the
+   * proxy settings and {@code snowflake.jdbc.map}. The OAuth token request uses them to get the
+   * same HTTP client as the connection.
+   */
+  private static Properties jdbcHttpClientProperties(SinkTaskConfig config) {
+    Properties properties = generateProxyParametersIfRequired(config);
+    properties.putAll(parseJdbcPropertiesMap(config));
+    return properties;
+  }
+
   protected static Properties parseJdbcPropertiesMap(SinkTaskConfig config) {
     if (config.getJdbcMap() == null) {
       return new Properties();
     }
     Properties properties = new Properties();
-    properties.putAll(Utils.parseCommaSeparatedKeyValuePairs(config.getJdbcMap()));
+    properties.putAll(
+        Utils.parseCommaSeparatedKeyValuePairs(
+            KafkaConnectorConfigParams.SNOWFLAKE_JDBC_MAP, config.getJdbcMap()));
     return properties;
   }
 

@@ -311,6 +311,24 @@ public class InternalUtilsTest {
   }
 
   @Test
+  public void parseJdbcPropertiesMapErrorNamesTheJdbcMapSetting() {
+    SinkTaskConfig config =
+        SinkTaskConfigTestBuilder.builder()
+            .connectorName("test")
+            .taskId("0")
+            .jdbcMap("a:b,password-without-colon")
+            .build();
+
+    SnowflakeKafkaConnectorException e =
+        assertThrows(
+            SnowflakeKafkaConnectorException.class,
+            () -> InternalUtils.parseJdbcPropertiesMap(config));
+
+    assertTrue(e.getMessage().contains("snowflake.jdbc.map: entry 2 (of 2, split on ',')"));
+    assertFalse(e.getMessage().contains("password-without-colon"));
+  }
+
+  @Test
   public void makeJdbcDriverProperties_setsAllFields() {
     String pemKey = Base64.getEncoder().encodeToString(TestUtils.generatePrivateKey().getEncoded());
     SnowflakeURL url = new SnowflakeURL("https://testaccount.snowflakecomputing.com:443");
@@ -337,6 +355,7 @@ public class InternalUtilsTest {
     assertEquals("on", props.getProperty(InternalUtils.JDBC_SSL));
     assertEquals("true", props.getProperty(InternalUtils.JDBC_SESSION_KEEP_ALIVE));
     assertEquals("json", props.getProperty(InternalUtils.JDBC_QUERY_RESULT_FORMAT));
+    assertEquals("1", props.getProperty(InternalUtils.JDBC_MULTI_STATEMENT_COUNT));
   }
 
   @Test

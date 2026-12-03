@@ -110,12 +110,10 @@ public enum SnowflakeErrors {
           + AuthenticatorType.SNOWFLAKE_JWT.toConfigValue()),
   ERROR_0030(
       "0030",
-      String.format(
-          "Invalid %s map",
-          KafkaConnectorConfigParams.SNOWFLAKE_STREAMING_CLIENT_PROVIDER_OVERRIDE_MAP),
-      String.format(
-          "Failed to parse %s map",
-          KafkaConnectorConfigParams.SNOWFLAKE_STREAMING_CLIENT_PROVIDER_OVERRIDE_MAP)),
+      "Invalid key:value map setting",
+      "A connector setting that takes comma separated key:value pairs could not be parsed. The"
+          + " message names the setting and the position of the bad entry. The entry itself is not"
+          + " shown because it may hold secrets."),
   ERROR_0031(
       "0031",
       "Failed to combine JDBC properties",

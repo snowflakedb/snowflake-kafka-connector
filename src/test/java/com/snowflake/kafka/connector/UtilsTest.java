@@ -10,9 +10,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.snowflake.kafka.connector.Constants.KafkaConnectorConfigParams;
 import com.snowflake.kafka.connector.internal.SnowflakeErrors;
+import com.snowflake.kafka.connector.internal.SnowflakeKafkaConnectorException;
 import com.snowflake.kafka.connector.internal.TestUtils;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import org.apache.log4j.Logger;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.contrib.java.lang.system.EnvironmentVariables;
@@ -334,5 +337,112 @@ public class UtilsTest {
     assertEquals("My-Table", Utils.getTableName("myTopic", resolver, false));
     assertEquals("MIXEDCASE", Utils.getTableName("otherTopic", resolver, true));
     assertEquals("MIXEDCASE", Utils.getTableName("otherTopic", resolver, false));
+  }
+
+  private static String icebergOptionsRejection(String options) {
+    try {
+      Utils.validateIcebergCreateTableOptions(options);
+    } catch (IllegalArgumentException e) {
+      return e.getMessage();
+    }
+    throw new AssertionError("accepted options: " + options);
+  }
+
+  @Test
+  public void validateIcebergCreateTableOptions_acceptsAbsentBlankAndPlainOptions() {
+    Utils.validateIcebergCreateTableOptions(null);
+    Utils.validateIcebergCreateTableOptions("");
+    Utils.validateIcebergCreateTableOptions("   ");
+    Utils.validateIcebergCreateTableOptions(
+        "EXTERNAL_VOLUME='my_vol' ICEBERG_VERSION=3 CLUSTER BY"
+            + " (RECORD_METADATA:\"offset\"::NUMBER)");
+  }
+
+  @Test
+  public void validateIcebergCreateTableOptions_rejectsStatementDelimiter() {
+    assertEquals(
+        "snowflake.iceberg.create.table.options must not contain ';' or SQL comments ('--', '/*',"
+            + " '//'), found ';'",
+        icebergOptionsRejection("EXTERNAL_VOLUME='v'; SELECT 1"));
+  }
+
+  @Test
+  public void validateIcebergCreateTableOptions_rejectsCommentMarkers() {
+    assertTrue(icebergOptionsRejection("EXTERNAL_VOLUME='v' -- x").endsWith("found '--'"));
+    assertTrue(icebergOptionsRejection("EXTERNAL_VOLUME='v' /* x */").endsWith("found '/*'"));
+    assertTrue(icebergOptionsRejection("EXTERNAL_VOLUME='v' // x").endsWith("found '//'"));
+  }
+
+  @Test
+  public void validateIcebergCreateTableOptions_rejectsMarkersInsideQuotedString() {
+    assertTrue(icebergOptionsRejection("COMMENT='see http://x'").endsWith("found '//'"));
+    assertTrue(icebergOptionsRejection("COMMENT='a -- b'").endsWith("found '--'"));
+  }
+
+  @Test
+  public void testEscapeControlCharacters() {
+    assertEquals("plain_key-1", Utils.escapeControlCharacters("plain_key-1"));
+    assertEquals("a\\nb\\rc\\td", Utils.escapeControlCharacters("a\nb\rc\td"));
+    assertEquals("a\\u001bb\\u0000c", Utils.escapeControlCharacters("a\u001bb\u0000c"));
+    // A real line break and a literal backslash followed by 'n' must stay distinguishable.
+    assertEquals("a\\\\nb", Utils.escapeControlCharacters("a\\nb"));
+    assertEquals("a\\\\b", Utils.escapeControlCharacters("a\\b"));
+    assertNull(Utils.escapeControlCharacters(null));
+  }
+
+  @Test
+  public void testFormatStringKeepsBackslashesAndDollarsInArguments() {
+    assertEquals("a \\u000a b $1", Utils.formatString("a {} b {}", "\\u000a", "$1"));
+  }
+
+  @Test
+  public void testParseCommaSeparatedKeyValuePairs() {
+    Map<String, String> pairs = Utils.parseCommaSeparatedKeyValuePairs("s", " k1 : v1 ,k2:v2");
+    assertEquals(Map.of("k1", "v1", "k2", "v2"), pairs);
+  }
+
+  @Test
+  public void testInvalidCommaSeparatedKeyValuePairsNamesSettingAndEntry() {
+    String expected = "my.setting: entry 2 (of 3, split on ',') is not in key:value form";
+    assertParseError("a:b,c,d:e", expected);
+    assertParseError("a:b,c,d:e", "Expected comma-separated pairs such as k1:v1,k2:v2");
+    assertParseError("a:b,c:d:e,f:g", expected);
+    assertParseError("a:b,:c,d:e", expected);
+    assertParseError("a:b,c: ,d:e", expected);
+    assertParseError("a:b,,d:e", expected);
+    // Pairs separated by something other than a comma are one entry.
+    assertParseError(
+        "a:1;b:2;c:3", "my.setting: entry 1 (of 1, split on ',') is not in key:value form");
+  }
+
+  @Test
+  public void testInvalidCommaSeparatedKeyValuePairsDoesNotExposeInput() {
+    Logger logger = Logger.getLogger(Utils.class);
+    CapturingLogAppender appender = new CapturingLogAppender();
+    logger.addAppender(appender);
+    try {
+      String message = parseErrorMessage("password:hunter2,broken-secret\nFORGED LOG LINE");
+      assertFalse(message.contains("hunter2"));
+      assertFalse(message.contains("broken-secret"));
+      assertFalse(message.contains("FORGED LOG LINE"));
+      assertFalse(appender.rendered().contains("hunter2"));
+      assertFalse(appender.rendered().contains("FORGED LOG LINE"));
+    } finally {
+      logger.removeAppender(appender);
+    }
+  }
+
+  private static void assertParseError(String input, String expectedMessagePart) {
+    assertTrue(parseErrorMessage(input).contains(expectedMessagePart));
+  }
+
+  private static String parseErrorMessage(String input) {
+    try {
+      Utils.parseCommaSeparatedKeyValuePairs("my.setting", input);
+    } catch (SnowflakeKafkaConnectorException e) {
+      assertEquals(SnowflakeErrors.ERROR_0030.getCode(), e.getCode());
+      return e.getMessage();
+    }
+    return fail("expected the invalid map to be rejected");
   }
 }
