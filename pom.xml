@@ -641,6 +641,14 @@
             <scope>test</scope>
         </dependency>
 
+        <!-- ArchUnit: architecture rules, e.g. no use of Kafka internals (GitHub #1610) -->
+        <dependency>
+            <groupId>com.tngtech.archunit</groupId>
+            <artifactId>archunit</artifactId>
+            <version>1.5.1</version>
+            <scope>test</scope>
+        </dependency>
+
         <!-- Testcontainers for embedded proxy server in tests -->
         <dependency>
             <groupId>org.testcontainers</groupId>
