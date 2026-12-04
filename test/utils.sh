@@ -87,6 +87,15 @@ compile_protobuf_converter_and_data()
     echo -e "\n=== copied protobuf data to $TARGET_FOLDER ==="
 
     cp $PROTOBUF_CONVERTER_JAR $TARGET_FOLDER || true
+    # The converter jar bundles kafka-clients 1.0.0. On the worker classpath, its copies of classes
+    # that newer Kafka moved, such as AppInfoParser in Kafka 4.4, hide NoClassDefFoundErrors the
+    # connector would hit on a real worker (GitHub #1610). Use the worker's Kafka classes instead.
+    CONVERTER_TARGET_JAR="$TARGET_FOLDER/$(basename $PROTOBUF_CONVERTER_JAR)"
+    BUNDLED_KAFKA_CLASSES=$(unzip -Z1 "$CONVERTER_TARGET_JAR" | grep -c '^org/apache/kafka/' || true)
+    echo -e "\n=== removing $BUNDLED_KAFKA_CLASSES bundled Kafka entries from $CONVERTER_TARGET_JAR ==="
+    if [ "$BUNDLED_KAFKA_CLASSES" -gt 0 ]; then
+      zip -q -d "$CONVERTER_TARGET_JAR" 'org/apache/kafka/*'
+    fi
     echo -e "\n=== copied protobuf converter to $TARGET_FOLDER ==="
   else
     TARGET_FOLDER="$KAFKA_FOLDER_NAME/libs"
