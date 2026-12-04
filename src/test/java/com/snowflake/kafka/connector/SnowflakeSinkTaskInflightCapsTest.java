@@ -13,7 +13,7 @@ import org.junit.jupiter.api.Test;
 class SnowflakeSinkTaskInflightCapsTest {
 
   @Test
-  void startFailsWhenCapEnabledAndBundledSdkLacksInflightBeans() {
+  void startFailsWhenCapEnabledAndBundledSdkLacksInflightUsage() {
     Map<String, String> config = new HashMap<>(TestUtils.getConfig());
     config.put(Utils.TASK_ID, "0");
     config.put(SNOWFLAKE_STREAMING_MAX_TASK_INFLIGHT_ROWS, "10");

@@ -173,7 +173,7 @@ class SnowpipeStreamingPartitionChannelTest {
   }
 
   @Test
-  void getInflightUsageIsZeroWithoutJmxWhileChannelIsOpening() throws Exception {
+  void getInflightUsageIsZeroWithoutReadingWhileChannelIsOpening() throws Exception {
     CountDownLatch blockExecutor = new CountDownLatch(1);
     openChannelIoExecutor.submit(
         () -> {
@@ -184,8 +184,8 @@ class SnowpipeStreamingPartitionChannelTest {
     try {
       SnowpipeStreamingPartitionChannel partitionChannel = createPartitionChannel();
       assertTrue(partitionChannel.isInitializing(), "open must still be pending");
-      // No beans are registered, so any JMX read would throw. The preemptive timeout turns a read
-      // that blocks on the pending open into a failure instead of a hang.
+      // The bundled SDK has no getInflightUsage, so any read would throw. The preemptive timeout
+      // turns a read that blocks on the pending open into a failure instead of a hang.
       assertEquals(
           InflightUsage.NONE,
           assertTimeoutPreemptively(Duration.ofSeconds(5), partitionChannel::getInflightUsage));
@@ -195,27 +195,27 @@ class SnowpipeStreamingPartitionChannelTest {
   }
 
   @Test
-  void getInflightUsageReadsTheReaderOfTheOpenedSdkChannel() {
+  void getInflightUsageReadsTheOpenedSdkChannel() {
     SnowpipeStreamingPartitionChannel partitionChannel = createPartitionChannel();
-    partitionChannel.inflightReaders = fakeReaders;
+    partitionChannel.inflightReader = fakeReaders;
     SnowflakeStreamingIngestChannel sdkChannel = partitionChannel.getChannel();
     fakeReaders.readerFor(sdkChannel).set(5, 500);
 
     assertEquals(new InflightUsage(5, 500), partitionChannel.getInflightUsage());
     fakeReaders.readerFor(sdkChannel).set(6, 600);
     assertEquals(new InflightUsage(6, 600), partitionChannel.getInflightUsage());
-    // Resolved once for the instance and reused by every later read.
-    assertEquals(1, fakeReaders.resolutions);
+    // One SDK call per read.
+    assertEquals(2, fakeReaders.readerFor(sdkChannel).reads);
   }
 
   @Test
-  void getInflightUsageReadsTheReaderOfTheNewInstanceAfterReopen() {
+  void getInflightUsageReadsTheNewInstanceAfterReopen() {
     TrackingStreamingIngestClient newClient =
         new TrackingStreamingIngestClient(
             pipeName, new TrackingIngestClientSupplier(), "recreated_client_" + pipeName);
     SnowpipeStreamingPartitionChannel partitionChannel =
         createPartitionChannel(invalidClient -> newClient);
-    partitionChannel.inflightReaders = fakeReaders;
+    partitionChannel.inflightReader = fakeReaders;
     SnowflakeStreamingIngestChannel first = partitionChannel.getChannel();
     fakeReaders.readerFor(first).set(1, 10);
     assertEquals(new InflightUsage(1, 10), partitionChannel.getInflightUsage());
@@ -223,24 +223,23 @@ class SnowpipeStreamingPartitionChannelTest {
     trackingClientSupplier.markClientInvalid();
     partitionChannel.triggerReopenForInvalidClient();
     SnowflakeStreamingIngestChannel second = partitionChannel.getChannel();
-    // The reader of the old instance throws on every read, like the SDK's after a reopen.
-    fakeReaders.readerFor(first).failure = new IllegalStateException("closed, reopened");
+    // The old instance throws on every read, like a closed SDK channel.
+    fakeReaders.readerFor(first).failure = closedChannelError();
     fakeReaders.readerFor(second).set(5, 500);
 
     assertEquals(new InflightUsage(5, 500), partitionChannel.getInflightUsage());
-    assertEquals(2, fakeReaders.resolutions);
   }
 
   @Test
   void getInflightUsageIsZeroOnceChannelClosedWithoutReading() throws Exception {
     SnowpipeStreamingPartitionChannel partitionChannel = createPartitionChannel();
-    partitionChannel.inflightReaders = fakeReaders;
+    partitionChannel.inflightReader = fakeReaders;
     SnowflakeStreamingIngestChannel sdkChannel = partitionChannel.getChannel();
     fakeReaders.readerFor(sdkChannel).set(5, 500);
     assertEquals(new InflightUsage(5, 500), partitionChannel.getInflightUsage());
 
     partitionChannel.closeChannelAsync().get(5, TimeUnit.SECONDS);
-    fakeReaders.readerFor(sdkChannel).failure = new IllegalStateException("closed, reopened");
+    fakeReaders.readerFor(sdkChannel).failure = closedChannelError();
 
     assertEquals(InflightUsage.NONE, partitionChannel.getInflightUsage());
     assertEquals(1, fakeReaders.readerFor(sdkChannel).reads);
@@ -249,7 +248,7 @@ class SnowpipeStreamingPartitionChannelTest {
   @Test
   void getInflightUsageIsZeroForChannelClosedFromAnotherThread() throws Exception {
     SnowpipeStreamingPartitionChannel partitionChannel = createPartitionChannel();
-    partitionChannel.inflightReaders = fakeReaders;
+    partitionChannel.inflightReader = fakeReaders;
     SnowflakeStreamingIngestChannel sdkChannel = partitionChannel.getChannel();
     fakeReaders.readerFor(sdkChannel).set(5, 500);
 
@@ -263,14 +262,13 @@ class SnowpipeStreamingPartitionChannelTest {
   @Test
   void getInflightUsageIsZeroWhenChannelClosesDuringTheRead() {
     SnowpipeStreamingPartitionChannel partitionChannel = createPartitionChannel();
-    partitionChannel.inflightReaders = fakeReaders;
+    partitionChannel.inflightReader = fakeReaders;
     SnowflakeStreamingIngestChannel sdkChannel = partitionChannel.getChannel();
-    // The close lands between the state check and the read, so the SDK reader finds the instance
-    // closed.
+    // The close lands between the state check and the read, so the SDK finds the instance closed.
     fakeReaders.readerFor(sdkChannel).beforeRead =
         () -> {
           partitionChannel.closeChannelAsync().join();
-          throw new IllegalStateException("closed, reopened");
+          throw closedChannelError();
         };
 
     assertEquals(InflightUsage.NONE, partitionChannel.getInflightUsage());
@@ -279,12 +277,12 @@ class SnowpipeStreamingPartitionChannelTest {
   @Test
   void getInflightUsageIsZeroWhenClientClosesDuringTheRead() {
     SnowpipeStreamingPartitionChannel partitionChannel = createPartitionChannel();
-    partitionChannel.inflightReaders = fakeReaders;
+    partitionChannel.inflightReader = fakeReaders;
     SnowflakeStreamingIngestChannel sdkChannel = partitionChannel.getChannel();
     fakeReaders.readerFor(sdkChannel).beforeRead =
         () -> {
           trackingClient.markClosed();
-          throw new IllegalStateException("closed, reopened");
+          throw closedChannelError();
         };
 
     assertEquals(InflightUsage.NONE, partitionChannel.getInflightUsage());
@@ -293,9 +291,9 @@ class SnowpipeStreamingPartitionChannelTest {
   @Test
   void getInflightUsageIsUnavailableWhenReadFailsOnOpenChannel() {
     SnowpipeStreamingPartitionChannel partitionChannel = createPartitionChannel();
-    partitionChannel.inflightReaders = fakeReaders;
+    partitionChannel.inflightReader = fakeReaders;
     SnowflakeStreamingIngestChannel sdkChannel = partitionChannel.getChannel();
-    IllegalStateException failure = new IllegalStateException("no inflight gauge pushed");
+    SFException failure = new SFException("Fatal", "read failed", 500, "InternalServerError");
     fakeReaders.readerFor(sdkChannel).failure = failure;
 
     InflightUsageUnavailableException thrown =
@@ -305,24 +303,9 @@ class SnowpipeStreamingPartitionChannelTest {
   }
 
   @Test
-  void getInflightUsageIsUnavailableWhenReaderResolutionFailsOnOpenChannel() {
-    SnowpipeStreamingPartitionChannel partitionChannel = createPartitionChannel();
-    IllegalStateException failure = new IllegalStateException("failed JMX registration");
-    partitionChannel.inflightReaders =
-        channel -> {
-          throw failure;
-        };
-    partitionChannel.getChannel();
-
-    InflightUsageUnavailableException thrown =
-        assertThrows(InflightUsageUnavailableException.class, partitionChannel::getInflightUsage);
-    assertSame(failure, thrown.getCause());
-  }
-
-  @Test
   void getInflightUsageIsUnavailableWhenReaderReportsANegativeCount() {
     SnowpipeStreamingPartitionChannel partitionChannel = createPartitionChannel();
-    partitionChannel.inflightReaders = fakeReaders;
+    partitionChannel.inflightReader = fakeReaders;
     SnowflakeStreamingIngestChannel sdkChannel = partitionChannel.getChannel();
     fakeReaders.readerFor(sdkChannel).set(1, -1);
 
@@ -331,27 +314,28 @@ class SnowpipeStreamingPartitionChannelTest {
     assertTrue(thrown.getCause().getMessage().contains("negative"), thrown.getMessage());
   }
 
-  /** Fake inflight readers, one per SDK channel instance, created on first use. */
-  private static final class FakeInflightReaders
-      implements ChannelInflightMetrics.InflightReaderFactory {
-    private final Map<SnowflakeStreamingIngestChannel, FakeInflightReader> readers =
-        new java.util.IdentityHashMap<>();
-    int resolutions;
+  /** The error the SDK throws when reading a closed channel. */
+  private static SFException closedChannelError() {
+    return new SFException("ClosedChannelError", "Channel is closed", 409, "Conflict");
+  }
 
-    synchronized FakeInflightReader readerFor(SnowflakeStreamingIngestChannel channel) {
-      return readers.computeIfAbsent(channel, c -> new FakeInflightReader());
+  /** A fake inflight reader with one fake usage per SDK channel instance, created on first use. */
+  private static final class FakeInflightReaders implements ChannelInflightMetrics.InflightReader {
+    private final Map<SnowflakeStreamingIngestChannel, FakeChannelUsage> usages =
+        new java.util.IdentityHashMap<>();
+
+    synchronized FakeChannelUsage readerFor(SnowflakeStreamingIngestChannel channel) {
+      return usages.computeIfAbsent(channel, c -> new FakeChannelUsage());
     }
 
     @Override
-    public synchronized ChannelInflightMetrics.InflightReader forChannel(
-        SnowflakeStreamingIngestChannel channel) {
-      resolutions++;
-      return readerFor(channel);
+    public InflightUsage read(SnowflakeStreamingIngestChannel channel) {
+      return readerFor(channel).read();
     }
   }
 
   /** Returns its counts, or runs {@link #beforeRead} and throws {@link #failure}. */
-  private static final class FakeInflightReader implements ChannelInflightMetrics.InflightReader {
+  private static final class FakeChannelUsage {
     volatile long rows;
     volatile long bytes;
     volatile RuntimeException failure;
@@ -363,8 +347,7 @@ class SnowpipeStreamingPartitionChannelTest {
       this.bytes = bytes;
     }
 
-    @Override
-    public long rows() {
+    InflightUsage read() {
       reads++;
       if (beforeRead != null) {
         beforeRead.run();
@@ -372,15 +355,7 @@ class SnowpipeStreamingPartitionChannelTest {
       if (failure != null) {
         throw failure;
       }
-      return rows;
-    }
-
-    @Override
-    public long bytes() {
-      if (failure != null) {
-        throw failure;
-      }
-      return bytes;
+      return new InflightUsage(rows, bytes);
     }
   }
 

@@ -160,8 +160,7 @@ public class SnowflakeSinkTask extends SinkTask {
         config.getPrometheusMetricsHost());
 
     // Fail at start, not on the first put, when a task inflight cap is enabled against an SDK
-    // that cannot report inflight usage. After the bootstrap knobs, because the first check
-    // bootstraps the SDK core, which reads them only once.
+    // that cannot report inflight usage.
     ChannelInflightMetrics.requireSdkSupport(
         config.getMaxTaskInflightRows(), config.getMaxTaskInflightBytes());
 

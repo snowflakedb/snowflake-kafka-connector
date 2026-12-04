@@ -92,12 +92,9 @@ public class SnowpipeStreamingPartitionChannel implements TopicPartitionChannel 
 
   private volatile SnowflakeStreamingIngestClient streamingClient;
 
-  /** The inflight reader resolved for the SDK channel instance last read. */
-  private volatile BoundInflightReader inflightReader;
-
-  /** Resolves the inflight reader of each SDK channel instance. */
+  /** Reads the inflight usage of the SDK channel instance. */
   @VisibleForTesting
-  ChannelInflightMetrics.InflightReaderFactory inflightReaders = ChannelInflightMetrics.SDK_READERS;
+  ChannelInflightMetrics.InflightReader inflightReader = ChannelInflightMetrics.SDK_READER;
 
   private final ClientRecreator clientRecreator;
   private final ExecutorService openChannelIoExecutor;
@@ -959,9 +956,6 @@ public class SnowpipeStreamingPartitionChannel implements TopicPartitionChannel 
    * InflightUsage#NONE}. So does a read that fails because the SDK channel or its client closed, or
    * the channel reopened, during the read.
    *
-   * <p>The reader is resolved once for each SDK channel instance. A reopen binds a new reader to
-   * the new instance.
-   *
    * @throws InflightUsageUnavailableException if a read fails while the channel and its client are
    *     open
    */
@@ -973,20 +967,13 @@ public class SnowpipeStreamingPartitionChannel implements TopicPartitionChannel 
     }
     SnowflakeStreamingIngestChannel sdkChannel = future.join();
     try {
-      BoundInflightReader bound = this.inflightReader;
-      if (bound == null || bound.sdkChannel != sdkChannel) {
-        bound = new BoundInflightReader(sdkChannel, inflightReaders.forChannel(sdkChannel));
-        this.inflightReader = bound;
-      }
-      long rows = bound.reader.rows();
-      long bytes = bound.reader.bytes();
+      InflightUsage usage = inflightReader.read(sdkChannel);
       // A negative count would offset other channels and lift the cap.
-      if (rows < 0 || bytes < 0) {
-        throw new IllegalStateException(
-            "negative inflight usage: rows " + rows + ", bytes " + bytes);
+      if (usage.getRows() < 0 || usage.getBytes() < 0) {
+        throw new IllegalStateException("negative inflight usage: " + usage);
       }
-      return new InflightUsage(rows, bytes);
-    } catch (IllegalStateException e) {
+      return usage;
+    } catch (IllegalStateException | SFException e) {
       if (cancelled.get()
           || this.channel != future
           || sdkChannel.isClosed()
@@ -995,18 +982,6 @@ public class SnowpipeStreamingPartitionChannel implements TopicPartitionChannel 
       }
       throw new InflightUsageUnavailableException(
           "Failed to read the inflight usage of open channel " + channelName, e);
-    }
-  }
-
-  /** An inflight reader, valid for exactly the SDK channel instance it was resolved for. */
-  private static final class BoundInflightReader {
-    final SnowflakeStreamingIngestChannel sdkChannel;
-    final ChannelInflightMetrics.InflightReader reader;
-
-    BoundInflightReader(
-        SnowflakeStreamingIngestChannel sdkChannel, ChannelInflightMetrics.InflightReader reader) {
-      this.sdkChannel = sdkChannel;
-      this.reader = reader;
     }
   }
 

@@ -1,92 +1,47 @@
 package com.snowflake.kafka.connector.internal.streaming.v2;
 
-import com.snowflake.ingest.streaming.SnowflakeStreamingIngestChannel;
-import java.util.function.Supplier;
-
 /**
- * Stand-ins for the snowpipe-streaming {@code JmxMetrics} API, each with a different subset of its
- * static methods. They are public at the top level because the connector resolves them through
- * {@code MethodHandles.publicLookup()}, like the SDK classes.
+ * Stand-ins for SDK channel types with and without the snowpipe-streaming {@code
+ * getInflightUsage()} API. They are public because the connector resolves them through {@code
+ * MethodHandles.publicLookup()}, like the SDK classes.
  */
 public final class FakeInflightSdk {
 
   private FakeInflightSdk() {}
 
-  /** What every fake {@code inflightReader} returns. */
-  static volatile Supplier<Reader> readers = Reader::new;
+  /** A fake SDK {@code InflightUsage}. */
+  public static final class Usage {
+    private final long rows;
+    private final long bytes;
 
-  /** A fake {@code InflightReader}: returns its fields, or throws {@link #failure}. */
-  public static final class Reader {
-    public volatile long rows;
-    public volatile long bytes;
-    public volatile RuntimeException failure;
+    public Usage(long rows, long bytes) {
+      this.rows = rows;
+      this.bytes = bytes;
+    }
 
-    public long rows() {
-      if (failure != null) {
-        throw failure;
-      }
+    public long getRows() {
       return rows;
     }
 
-    public long bytes() {
-      if (failure != null) {
-        throw failure;
-      }
+    public long getBytes() {
       return bytes;
     }
   }
 
-  static Reader readerFor(SnowflakeStreamingIngestChannel channel) {
-    if (channel == null) {
-      throw new IllegalArgumentException("channel is null");
-    }
-    return readers.get();
+  /** A channel type that provides inflight usage. */
+  public interface WithUsage {
+    Usage getInflightUsage();
   }
 
-  /** An SDK with readers whose metrics sink registered at bootstrap. */
-  public static final class SinkRegistered {
-    public static Reader inflightReader(SnowflakeStreamingIngestChannel channel) {
-      return readerFor(channel);
-    }
-
-    public static boolean isMetricsSinkRegistered() {
-      return true;
-    }
+  /** A channel type whose inflight usage has no row count. */
+  public interface WithUsageWithoutRows {
+    WithoutRows getInflightUsage();
   }
 
-  /** An SDK with readers whose metrics sink failed to register at bootstrap. */
-  public static final class SinkFailed {
-    public static Reader inflightReader(SnowflakeStreamingIngestChannel channel) {
-      return readerFor(channel);
-    }
-
-    public static boolean isMetricsSinkRegistered() {
-      return false;
-    }
-  }
-
-  /** An SDK with readers that cannot report its metrics sink. */
-  public static final class WithoutSinkCheck {
-    public static Reader inflightReader(SnowflakeStreamingIngestChannel channel) {
-      return readerFor(channel);
-    }
-  }
-
-  /** An SDK with readers whose metrics sink check fails. */
-  public static final class SinkCheckThrows {
-    public static Reader inflightReader(SnowflakeStreamingIngestChannel channel) {
-      return readerFor(channel);
-    }
-
-    public static boolean isMetricsSinkRegistered() {
-      throw new IllegalStateException("bootstrap failed");
-    }
-  }
-
-  /** An SDK that reports its metrics sink but provides no inflight readers. */
-  public static final class WithoutReader {
-    public static boolean isMetricsSinkRegistered() {
-      return true;
+  /** A usage type without {@code getRows()}. */
+  public static final class WithoutRows {
+    public long getBytes() {
+      return 0;
     }
   }
 }

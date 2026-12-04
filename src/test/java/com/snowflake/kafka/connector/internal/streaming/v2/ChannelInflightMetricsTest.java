@@ -7,10 +7,15 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.withSettings;
 
+import com.snowflake.ingest.streaming.SFException;
 import com.snowflake.ingest.streaming.SnowflakeStreamingIngestChannel;
+import com.snowflake.kafka.connector.internal.streaming.channel.InflightUsage;
 import org.apache.kafka.connect.errors.ConnectException;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 class ChannelInflightMetricsTest {
@@ -18,142 +23,89 @@ class ChannelInflightMetricsTest {
   private static final String ROWS_KEY = "snowflake.streaming.max.task.inflight.rows";
   private static final String MEGABYTES_KEY = "snowflake.streaming.max.task.inflight.megabytes";
 
-  @AfterEach
-  void tearDown() {
-    FakeInflightSdk.readers = FakeInflightSdk.Reader::new;
+  /** An SDK channel that also provides {@link FakeInflightSdk.WithUsage}. */
+  private static SnowflakeStreamingIngestChannel channelWithUsage() {
+    return mock(
+        SnowflakeStreamingIngestChannel.class,
+        withSettings().extraInterfaces(FakeInflightSdk.WithUsage.class));
   }
 
-  // --- reading through the SDK reader API ---
+  // --- reading through the SDK inflight usage API ---
 
   @Test
-  void readerReadsRowsAndBytesOfTheResolvedSdkReader() throws Exception {
-    FakeInflightSdk.Reader sdkReader = new FakeInflightSdk.Reader();
-    sdkReader.rows = 7;
-    sdkReader.bytes = 700;
-    FakeInflightSdk.readers = () -> sdkReader;
+  void readerReadsRowsAndBytesFromOneUsageCall() throws Exception {
+    SnowflakeStreamingIngestChannel channel = channelWithUsage();
+    FakeInflightSdk.WithUsage usage = (FakeInflightSdk.WithUsage) channel;
+    when(usage.getInflightUsage())
+        .thenReturn(new FakeInflightSdk.Usage(7, 700), new FakeInflightSdk.Usage(8, 800));
+    ChannelInflightMetrics.InflightReader reader =
+        ChannelInflightMetrics.readerOf(FakeInflightSdk.WithUsage.class);
+
+    assertEquals(new InflightUsage(7, 700), reader.read(channel));
+    assertEquals(new InflightUsage(8, 800), reader.read(channel));
+    verify(usage, times(2)).getInflightUsage();
+  }
+
+  @Test
+  void readerPassesTheSdkExceptionThroughUnwrapped() throws Exception {
+    SnowflakeStreamingIngestChannel channel = channelWithUsage();
+    SFException failure = new SFException("ClosedChannelError", "closed", 409, "Conflict");
+    when(((FakeInflightSdk.WithUsage) channel).getInflightUsage()).thenThrow(failure);
 
     ChannelInflightMetrics.InflightReader reader =
-        ChannelInflightMetrics.readersOf(FakeInflightSdk.SinkRegistered.class)
-            .forChannel(mock(SnowflakeStreamingIngestChannel.class));
+        ChannelInflightMetrics.readerOf(FakeInflightSdk.WithUsage.class);
 
-    assertEquals(7, reader.rows());
-    assertEquals(700, reader.bytes());
-    sdkReader.rows = 8;
-    assertEquals(8, reader.rows());
+    assertSame(failure, assertThrows(SFException.class, () -> reader.read(channel)));
   }
 
   @Test
-  void readerPassesTheSdkIllegalStateExceptionThroughUnwrapped() throws Exception {
-    FakeInflightSdk.Reader sdkReader = new FakeInflightSdk.Reader();
-    IllegalStateException failure = new IllegalStateException("no inflight gauge pushed");
-    sdkReader.failure = failure;
-    FakeInflightSdk.readers = () -> sdkReader;
-
-    ChannelInflightMetrics.InflightReader reader =
-        ChannelInflightMetrics.readersOf(FakeInflightSdk.SinkRegistered.class)
-            .forChannel(mock(SnowflakeStreamingIngestChannel.class));
-
-    assertSame(failure, assertThrows(IllegalStateException.class, reader::rows));
-    assertSame(failure, assertThrows(IllegalStateException.class, reader::bytes));
-  }
-
-  @Test
-  void readerResolutionPassesTheSdkIllegalArgumentExceptionThrough() throws Exception {
-    ChannelInflightMetrics.InflightReaderFactory readers =
-        ChannelInflightMetrics.readersOf(FakeInflightSdk.SinkRegistered.class);
-
-    assertThrows(IllegalArgumentException.class, () -> readers.forChannel(null));
-  }
-
-  @Test
-  void sdkReadersReportNoReaderWhenTheSdkOnTheClasspathHasNone() {
-    // The test classpath bundles an SDK without the reader API.
+  void sdkReaderReportsNoUsageApiWhenTheSdkOnTheClasspathHasNone() {
+    // The test classpath bundles an SDK without getInflightUsage.
     IllegalStateException thrown =
         assertThrows(
             IllegalStateException.class,
             () ->
-                ChannelInflightMetrics.SDK_READERS.forChannel(
+                ChannelInflightMetrics.SDK_READER.read(
                     mock(SnowflakeStreamingIngestChannel.class)));
-    assertTrue(thrown.getMessage().contains("no inflight readers"), thrown.getMessage());
+    assertTrue(thrown.getMessage().contains("getInflightUsage"), thrown.getMessage());
   }
 
   // --- requireSdkSupport ---
 
   @Test
   void sdkSupportNotRequiredWhenBothCapsDisabled() {
-    assertDoesNotThrow(() -> ChannelInflightMetrics.requireSdkSupport(0, 0, "no.such.SdkClass"));
-  }
-
-  @Test
-  void sdkSupportFailsWhenRowsCapEnabledAndSdkLacksJmxMetrics() {
-    ConnectException thrown =
-        assertThrows(
-            ConnectException.class,
-            () -> ChannelInflightMetrics.requireSdkSupport(1, 0, "no.such.SdkClass"));
-    assertTrue(thrown.getMessage().contains(ROWS_KEY), thrown.getMessage());
-    assertTrue(thrown.getMessage().contains("no.such.SdkClass"), thrown.getMessage());
-    assertInstanceOf(ClassNotFoundException.class, thrown.getCause());
-  }
-
-  @Test
-  void sdkSupportPassesWhenSdkHasReadersAndMetricsSinkRegistered() {
     assertDoesNotThrow(
         () ->
-            ChannelInflightMetrics.requireSdkSupport(
-                1, 1, FakeInflightSdk.SinkRegistered.class.getName()));
+            ChannelInflightMetrics.requireSdkSupport(0, 0, SnowflakeStreamingIngestChannel.class));
   }
 
   @Test
-  void sdkSupportFailsWhenSdkProvidesNoInflightReaders() {
+  void sdkSupportPassesWhenSdkChannelProvidesInflightUsage() {
+    assertDoesNotThrow(
+        () -> ChannelInflightMetrics.requireSdkSupport(1, 1, FakeInflightSdk.WithUsage.class));
+  }
+
+  @Test
+  void sdkSupportFailsWhenSdkChannelLacksInflightUsage() {
+    // The test classpath bundles an SDK without getInflightUsage.
     ConnectException thrown =
-        assertThrows(
-            ConnectException.class,
-            () ->
-                ChannelInflightMetrics.requireSdkSupport(
-                    0, 1, FakeInflightSdk.WithoutReader.class.getName()));
+        assertThrows(ConnectException.class, () -> ChannelInflightMetrics.requireSdkSupport(1, 0));
     assertTrue(thrown.getMessage().contains(ROWS_KEY), thrown.getMessage());
     assertTrue(thrown.getMessage().contains(MEGABYTES_KEY), thrown.getMessage());
-    assertTrue(thrown.getMessage().contains("inflightReader"), thrown.getMessage());
+    assertTrue(thrown.getMessage().contains("getInflightUsage"), thrown.getMessage());
     assertInstanceOf(NoSuchMethodException.class, thrown.getCause());
   }
 
   @Test
-  void sdkSupportFailsWhenMetricsSinkDidNotRegister() {
+  void sdkSupportFailsWhenSdkInflightUsageLacksRows() {
     ConnectException thrown =
         assertThrows(
             ConnectException.class,
             () ->
                 ChannelInflightMetrics.requireSdkSupport(
-                    0, 1, FakeInflightSdk.SinkFailed.class.getName()));
-    assertTrue(thrown.getMessage().contains(ROWS_KEY), thrown.getMessage());
-    assertTrue(thrown.getMessage().contains(MEGABYTES_KEY), thrown.getMessage());
-    assertTrue(
-        thrown.getMessage().contains("Curated metrics are not pushed to Java"),
-        thrown.getMessage());
-  }
-
-  @Test
-  void sdkSupportFailsWhenSdkCannotReportMetricsSink() {
-    ConnectException thrown =
-        assertThrows(
-            ConnectException.class,
-            () ->
-                ChannelInflightMetrics.requireSdkSupport(
-                    1, 0, FakeInflightSdk.WithoutSinkCheck.class.getName()));
+                    0, 1, FakeInflightSdk.WithUsageWithoutRows.class));
     assertTrue(thrown.getMessage().contains(ROWS_KEY), thrown.getMessage());
     assertTrue(thrown.getMessage().contains(MEGABYTES_KEY), thrown.getMessage());
     assertInstanceOf(NoSuchMethodException.class, thrown.getCause());
-  }
-
-  @Test
-  void sdkSupportFailsWhenMetricsSinkCheckThrows() {
-    ConnectException thrown =
-        assertThrows(
-            ConnectException.class,
-            () ->
-                ChannelInflightMetrics.requireSdkSupport(
-                    1, 0, FakeInflightSdk.SinkCheckThrows.class.getName()));
-    assertEquals("Failed to check the snowpipe-streaming JMX metrics sink", thrown.getMessage());
-    assertInstanceOf(IllegalStateException.class, thrown.getCause());
   }
 }
