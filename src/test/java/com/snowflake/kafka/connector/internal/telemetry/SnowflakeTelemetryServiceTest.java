@@ -36,7 +36,6 @@ import java.util.concurrent.atomic.AtomicLong;
 import net.snowflake.client.internal.jdbc.telemetry.Telemetry;
 import net.snowflake.client.internal.jdbc.telemetry.TelemetryData;
 import net.snowflake.client.jdbc.internal.fasterxml.jackson.databind.JsonNode;
-import org.apache.kafka.common.utils.AppInfoParser;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -180,7 +179,7 @@ public class SnowflakeTelemetryServiceTest {
     assertEquals("TEST_APP", dataNode.get("app_name").asText());
     assertEquals("1", dataNode.get("task_id").asText());
     assertEquals(reportedStart, dataNode.get(TelemetryConstants.START_TIME).asLong());
-    assertEquals(AppInfoParser.getVersion(), dataNode.get("kafka_version").asText());
+    assertEquals(KafkaVersionResolver.getKafkaVersion(), dataNode.get("kafka_version").asText());
     assertEquals(System.getProperty("java.version"), dataNode.get(JDK_VERSION).asText());
     assertEquals(System.getProperty("java.vendor"), dataNode.get(JDK_DISTRIBUTION).asText());
     assertEquals(
