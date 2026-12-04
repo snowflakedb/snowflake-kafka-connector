@@ -92,18 +92,24 @@ jobs:
             test_group: core_java21
             marker_filter: 'not compatibility and not schema_evolution and not correctness and not pressure and not soak'
 
+          # ── Confluent Hub zip on the newest Kafka ─────────────────────────
+          # Keep this on the newest Confluent release. The zip does not bundle
+          # kafka-clients, so it is the only lane that runs against the worker's
+          # Kafka classes alone. The Apache lanes install the fat jar, whose bundled
+          # kafka-clients 3.9.2 hides classes that newer Kafka moved or removed
+          # (GitHub #1610). Confluent 8.4 ships Kafka 4.4.
           - platform: confluent
-            platform_version: '8.2.0'
+            platform_version: '8.4.0'
             snowflake_cloud: 'AWS'
             test_group: compatibility
             marker_filter: 'compatibility and not schema_evolution'
           - platform: confluent
-            platform_version: '8.2.0'
+            platform_version: '8.4.0'
             snowflake_cloud: 'AWS'
             test_group: schema_and_correctness
             marker_filter: 'schema_evolution or correctness'
           - platform: confluent
-            platform_version: '8.2.0'
+            platform_version: '8.4.0'
             snowflake_cloud: 'AWS'
             test_group: core
             marker_filter: 'not compatibility and not schema_evolution and not correctness and not pressure and not soak'
