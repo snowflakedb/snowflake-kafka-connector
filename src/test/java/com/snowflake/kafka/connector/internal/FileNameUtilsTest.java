@@ -5,6 +5,8 @@ import static com.snowflake.kafka.connector.internal.FileNameUtils.searchForMiss
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -217,5 +219,32 @@ public class FileNameUtilsTest {
                 fileName(filePrefix, 0, 10)),
             "[[0,10][11,20][21,100][101,1991][1996,2000][2001,2024]]",
             "[[1992,1995]]"));
+  }
+
+  /**
+   * The topic hash is part of stage file names, so it must match what Kafka's Crc32C produced
+   * before the connector stopped using it (GitHub #1610), or existing stage files are orphaned.
+   */
+  @Test
+  public void testFilePrefixTopicHashMatchesKafkaCrc32C() {
+    // computed with Kafka 3.9.2's org.apache.kafka.common.utils.Crc32C
+    assertThat(filePrefix("app", "table", "test_topic", 7))
+        .isEqualTo("app/table/50412292374535/");
+
+    for (String topic :
+        Arrays.asList("test_topic", "TEST_TOPIC", "a", "orders.v1-prod_2", "émoji-✓-topic")) {
+      for (int partition : new int[] {0, 1, 123, 0x7fff}) {
+        byte[] bytes = topic.toUpperCase().getBytes(StandardCharsets.UTF_8);
+        long kafkaCrc = org.apache.kafka.common.utils.Crc32C.compute(bytes, 0, bytes.length);
+        BigInteger expected =
+            BigInteger.valueOf(kafkaCrc)
+                .abs()
+                .multiply(BigInteger.valueOf(0x10000))
+                .add(BigInteger.valueOf(0x8000))
+                .add(BigInteger.valueOf(partition));
+        assertThat(filePrefix("app", "table", topic, partition))
+            .isEqualTo("app/table/" + expected + "/");
+      }
+    }
   }
 }

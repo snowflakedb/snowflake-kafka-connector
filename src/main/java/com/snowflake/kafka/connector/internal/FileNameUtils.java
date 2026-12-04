@@ -1,6 +1,7 @@
 package com.snowflake.kafka.connector.internal;
 
 import com.google.common.base.Strings;
+import com.google.common.hash.Hashing;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -9,7 +10,6 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import org.apache.commons.lang3.tuple.Pair;
-import org.apache.kafka.common.utils.Crc32C;
 
 public class FileNameUtils {
   private static final KCLogger LOGGER = new KCLogger(FileNameUtils.class.getName());
@@ -74,7 +74,9 @@ public class FileNameUtils {
       // In theory - we would support 32767 partitions, which is more than any reasonable value for
       // a single topic
       byte[] bytes = topic.toUpperCase().getBytes(StandardCharsets.UTF_8);
-      BigInteger hash = BigInteger.valueOf(Crc32C.compute(bytes, 0, bytes.length));
+      // CRC32C, as Kafka's internal Crc32C computed it. The value is part of stage file names, so
+      // it must not change. Kafka's class moved in 4.4 (GitHub #1610), so Guava computes it now.
+      BigInteger hash = BigInteger.valueOf(Hashing.crc32c().hashBytes(bytes).padToLong());
       partitionPart =
           hash.abs()
               .multiply(BigInteger.valueOf(0x10000))
