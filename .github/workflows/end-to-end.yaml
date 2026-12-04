@@ -142,21 +142,21 @@ jobs:
         include:
           # New platforms: full suite split into three groups.
           - platform: apache
-            platform_version: '4.1.1'
+            platform_version: '4.4.0'
             snowflake_cloud: 'AWS'
             java_test_version: '17'
             test_group: compatibility
             start_offset: 0
             marker_filter: 'compatibility and not schema_evolution'
           - platform: apache
-            platform_version: '4.1.1'
+            platform_version: '4.4.0'
             snowflake_cloud: 'AWS'
             java_test_version: '17'
             test_group: schema_and_correctness
             start_offset: 30
             marker_filter: 'schema_evolution or correctness'
           - platform: apache
-            platform_version: '4.1.1'
+            platform_version: '4.4.0'
             snowflake_cloud: 'AWS'
             java_test_version: '17'
             test_group: core
@@ -165,7 +165,7 @@ jobs:
 
           # ── Java 21 runtime coverage ──────────────────────────────────────
           # The connector is compiled to Java 11 bytecode but is increasingly run on
-          # newer Connect workers. Apache Kafka 4.1 fully supports Java 17 and 21 and
+          # newer Connect workers. Apache Kafka 4.4 fully supports Java 17 and 21 and
           # recommends running on the latest LTS, so this lane
           # exercises the shipped artifact on a Java 21 JVM without changing the compile
           # target. Only the core group runs here to bound CI cost; the 17 lanes above
@@ -174,27 +174,33 @@ jobs:
           # failure-log artifact name is derived from it and upload-artifact rejects
           # duplicate names.
           - platform: apache
-            platform_version: '4.1.1'
+            platform_version: '4.4.0'
             snowflake_cloud: 'AWS'
             java_test_version: '21'
             test_group: core_java21
             start_offset: 90
             marker_filter: 'not compatibility and not schema_evolution and not correctness and not pressure and not soak'
 
+          # ── Confluent Hub zip on the newest Kafka ─────────────────────────
+          # Keep this on the newest Confluent release. The zip does not bundle
+          # kafka-clients, so it is the only lane that runs against the worker's
+          # Kafka classes alone. The Apache lanes install the fat jar, whose bundled
+          # kafka-clients 3.9.2 hides classes that newer Kafka moved or removed
+          # (GitHub #1610). Confluent 8.4 ships Kafka 4.4.
           - platform: confluent
-            platform_version: '8.2.0'
+            platform_version: '8.4.0'
             snowflake_cloud: 'AWS'
             test_group: compatibility
             start_offset: 120
             marker_filter: 'compatibility and not schema_evolution'
           - platform: confluent
-            platform_version: '8.2.0'
+            platform_version: '8.4.0'
             snowflake_cloud: 'AWS'
             test_group: schema_and_correctness
             start_offset: 150
             marker_filter: 'schema_evolution or correctness'
           - platform: confluent
-            platform_version: '8.2.0'
+            platform_version: '8.4.0'
             snowflake_cloud: 'AWS'
             test_group: core
             start_offset: 180
