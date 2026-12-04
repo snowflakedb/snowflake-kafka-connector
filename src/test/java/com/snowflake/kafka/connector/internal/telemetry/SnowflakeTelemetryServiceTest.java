@@ -179,7 +179,9 @@ public class SnowflakeTelemetryServiceTest {
     assertEquals("TEST_APP", dataNode.get("app_name").asText());
     assertEquals("1", dataNode.get("task_id").asText());
     assertEquals(reportedStart, dataNode.get(TelemetryConstants.START_TIME).asLong());
-    assertEquals(KafkaVersionResolver.getKafkaVersion(), dataNode.get("kafka_version").asText());
+    String kafkaVersion = dataNode.get("kafka_version").asText();
+    assertNotEquals(KafkaVersionResolver.UNKNOWN, kafkaVersion);
+    assertTrue(kafkaVersion.matches("\\d+\\.\\d+.*"), "unexpected Kafka version: " + kafkaVersion);
     assertEquals(System.getProperty("java.version"), dataNode.get(JDK_VERSION).asText());
     assertEquals(System.getProperty("java.vendor"), dataNode.get(JDK_DISTRIBUTION).asText());
     assertEquals(

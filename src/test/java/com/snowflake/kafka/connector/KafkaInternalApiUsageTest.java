@@ -15,25 +15,25 @@ import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 
 /**
- * Guards against linking production code to Kafka internals that have been moved between releases.
- * The connector runs against the worker's Kafka jars, so a moved class fails it at runtime with
- * {@code NoClassDefFoundError} even though it compiles (GitHub #1610).
+ * Guards against linking production code to Kafka internals, which can move between releases. The
+ * connector runs against the worker's Kafka jars, so a moved class fails it at runtime with {@code
+ * NoClassDefFoundError} even though it compiles (GitHub #1610).
  *
  * <p>Scans the compiled production classes, so fully qualified references are caught as well as
  * imports.
  */
 public class KafkaInternalApiUsageTest {
 
+  /**
+   * Package prefixes that are not part of Kafka's public API. {@code common.utils} is blocked as a
+   * whole, not just the classes that have moved so far, because Kafka keeps moving its contents
+   * into {@code internals} (KAFKA-20297).
+   */
   private static final List<String> FORBIDDEN_REFERENCES =
-      Arrays.asList(
-          "org/apache/kafka/common/utils/internals/",
-          "org/apache/kafka/common/utils/AppInfoParser",
-          "org/apache/kafka/common/utils/SecurityUtils",
-          "org/apache/kafka/common/utils/ConfigUtils",
-          "org/apache/kafka/common/utils/LogContext");
+      Arrays.asList("org/apache/kafka/common/utils/");
 
   @Test
-  public void productionClassesDoNotReferenceMovedKafkaInternals() throws Exception {
+  public void productionClassesDoNotReferenceKafkaInternals() throws Exception {
     Path mainClasses =
         Paths.get(
             SnowflakeStreamingSinkConnector.class
