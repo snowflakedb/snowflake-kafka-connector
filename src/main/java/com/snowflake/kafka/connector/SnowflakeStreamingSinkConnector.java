@@ -150,7 +150,7 @@ public class SnowflakeStreamingSinkConnector extends SinkConnector {
 
     telemetryClient = conn.getTelemetryClient();
 
-    telemetryClient.reportKafkaConnectStart(connectorStartTime, this.config);
+    reportStartTelemetry(telemetryClient, connectorStartTime, config);
 
     setupComplete = true;
 
@@ -175,7 +175,31 @@ public class SnowflakeStreamingSinkConnector extends SinkConnector {
     }
 
     if (telemetryClient != null) {
-      telemetryClient.reportKafkaConnectStop(connectorStartTime);
+      reportStopTelemetry(telemetryClient, connectorStartTime);
+    }
+  }
+
+  /**
+   * Telemetry is best-effort and must never prevent the connector from starting. LinkageError is
+   * caught too because plugin/worker classpath mismatches surface that way (GitHub #1610).
+   */
+  @VisibleForTesting
+  static void reportStartTelemetry(
+      SnowflakeTelemetryService telemetry, long startTime, Map<String, String> config) {
+    try {
+      telemetry.reportKafkaConnectStart(startTime, config);
+    } catch (Exception | LinkageError e) {
+      LOGGER.warn("Failed to report connector start telemetry: {}", e.toString());
+    }
+  }
+
+  /** Like {@link #reportStartTelemetry}, telemetry must never fail connector stop. */
+  @VisibleForTesting
+  static void reportStopTelemetry(SnowflakeTelemetryService telemetry, long startTime) {
+    try {
+      telemetry.reportKafkaConnectStop(startTime);
+    } catch (Exception | LinkageError e) {
+      LOGGER.warn("Failed to report connector stop telemetry: {}", e.toString());
     }
   }
 
