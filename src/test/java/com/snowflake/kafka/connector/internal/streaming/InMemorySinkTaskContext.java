@@ -1,6 +1,10 @@
 package com.snowflake.kafka.connector.internal.streaming;
 
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Executors;
@@ -15,6 +19,9 @@ public class InMemorySinkTaskContext implements SinkTaskContext {
   private final Map<TopicPartition, Long> offsets = new HashMap();
   private long timeoutMs = -1L;
   private Set<TopicPartition> assignment;
+  private final Set<TopicPartition> paused = new HashSet<>();
+  private final List<Set<TopicPartition>> pauseCalls = new ArrayList<>();
+  private final List<Set<TopicPartition>> resumeCalls = new ArrayList<>();
 
   public InMemorySinkTaskContext(Set<TopicPartition> assignment) {
     this.assignment = assignment;
@@ -41,13 +48,61 @@ public class InMemorySinkTaskContext implements SinkTaskContext {
     this.timeoutMs = timeoutMs;
   }
 
+  /** The timeout last requested, or -1 if none is pending. Kafka Connect clears it on each poll. */
+  public long timeout() {
+    return this.timeoutMs;
+  }
+
   public Set<TopicPartition> assignment() {
     return this.assignment;
   }
 
-  public void pause(TopicPartition... partitions) {}
+  /** Like Kafka Connect, rejects a partition that is not assigned to the task. */
+  public void pause(TopicPartition... partitions) {
+    requireAssigned("pause", partitions);
+    pauseCalls.add(new HashSet<>(Arrays.asList(partitions)));
+    paused.addAll(Arrays.asList(partitions));
+  }
 
-  public void resume(TopicPartition... partitions) {}
+  /** Like Kafka Connect, rejects a partition that is not assigned to the task. */
+  public void resume(TopicPartition... partitions) {
+    requireAssigned("resume", partitions);
+    resumeCalls.add(new HashSet<>(Arrays.asList(partitions)));
+    paused.removeAll(Arrays.asList(partitions));
+  }
+
+  private void requireAssigned(String action, TopicPartition... partitions) {
+    for (TopicPartition partition : partitions) {
+      if (!assignment.contains(partition)) {
+        throw new IllegalStateException(
+            "Cannot " + action + " " + partition + ", which is not assigned: " + assignment);
+      }
+    }
+  }
+
+  /** Replaces the assignment, as a rebalance does. Partitions no longer assigned stay paused. */
+  public void setAssignment(Set<TopicPartition> assignment) {
+    this.assignment = assignment;
+  }
+
+  public Set<TopicPartition> pausedPartitions() {
+    return paused;
+  }
+
+  /** The partitions of every pause call so far, in order. */
+  public List<Set<TopicPartition>> pauseCalls() {
+    return pauseCalls;
+  }
+
+  /** The partitions of every resume call so far, in order. */
+  public List<Set<TopicPartition>> resumeCalls() {
+    return resumeCalls;
+  }
+
+  /** Whether any offset was set, which Kafka Connect turns into a rewind. */
+  public boolean hasOffsets() {
+    return !offsets.isEmpty();
+  }
 
   public void requestCommit() {}
 
