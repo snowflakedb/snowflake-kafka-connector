@@ -228,8 +228,7 @@ public class FileNameUtilsTest {
   @Test
   public void testFilePrefixTopicHashMatchesKafkaCrc32C() {
     // computed with Kafka 3.9.2's org.apache.kafka.common.utils.Crc32C
-    assertThat(filePrefix("app", "table", "test_topic", 7))
-        .isEqualTo("app/table/50412292374535/");
+    assertThat(filePrefix("app", "table", "test_topic", 7)).isEqualTo("app/table/50412292374535/");
 
     for (String topic :
         Arrays.asList("test_topic", "TEST_TOPIC", "a", "orders.v1-prod_2", "émoji-✓-topic")) {

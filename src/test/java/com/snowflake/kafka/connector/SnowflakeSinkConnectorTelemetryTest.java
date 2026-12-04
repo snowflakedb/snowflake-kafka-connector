@@ -23,8 +23,7 @@ public class SnowflakeSinkConnectorTelemetryTest {
         .when(telemetry)
         .reportKafkaConnectStart(anyLong(), anyMap());
 
-    SnowflakeSinkConnector.reportStartTelemetry(
-        telemetry, 0L, new HashMap<>()); // must not throw
+    SnowflakeSinkConnector.reportStartTelemetry(telemetry, 0L, new HashMap<>()); // must not throw
 
     verify(telemetry).reportKafkaConnectStart(anyLong(), anyMap());
   }
@@ -36,8 +35,7 @@ public class SnowflakeSinkConnectorTelemetryTest {
         .when(telemetry)
         .reportKafkaConnectStart(anyLong(), anyMap());
 
-    SnowflakeSinkConnector.reportStartTelemetry(
-        telemetry, 0L, new HashMap<>()); // must not throw
+    SnowflakeSinkConnector.reportStartTelemetry(telemetry, 0L, new HashMap<>()); // must not throw
   }
 
   @Test
