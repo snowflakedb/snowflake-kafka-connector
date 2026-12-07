@@ -56,6 +56,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 public class StreamingClientPropertiesTest {
 
@@ -251,6 +252,36 @@ public class StreamingClientPropertiesTest {
 
     assertThat(clientProps.getProperty(StreamingClientProperties.ENABLE_EVOLVE_SCHEMA_API))
         .isEqualTo(expected ? "true" : null);
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        KafkaConnectorConfigParams.SNOWFLAKE_STREAMING_MAX_TASK_INFLIGHT_ROWS,
+        KafkaConnectorConfigParams.SNOWFLAKE_STREAMING_MAX_TASK_INFLIGHT_MEGABYTES
+      })
+  void enablesInflightUsageApiWhenATaskInflightCapIsSet(String capKey) {
+    Map<String, String> connectorConfig = streamingConfigWithKey();
+    connectorConfig.put(capKey, "100");
+
+    Properties clientProps =
+        StreamingClientProperties.from(SinkTaskConfig.from(connectorConfig)).clientProperties;
+
+    assertThat(clientProps)
+        .containsEntry(StreamingClientProperties.ENABLE_INFLIGHT_USAGE_API, "true");
+  }
+
+  @Test
+  void leavesInflightUsageApiUnsetWithoutATaskInflightCap() {
+    Map<String, String> connectorConfig = streamingConfigWithKey();
+    connectorConfig.put(KafkaConnectorConfigParams.SNOWFLAKE_STREAMING_MAX_TASK_INFLIGHT_ROWS, "0");
+    connectorConfig.put(
+        KafkaConnectorConfigParams.SNOWFLAKE_STREAMING_MAX_TASK_INFLIGHT_MEGABYTES, "0");
+
+    Properties clientProps =
+        StreamingClientProperties.from(SinkTaskConfig.from(connectorConfig)).clientProperties;
+
+    assertThat(clientProps).doesNotContainKey(StreamingClientProperties.ENABLE_INFLIGHT_USAGE_API);
   }
 
   @Test
