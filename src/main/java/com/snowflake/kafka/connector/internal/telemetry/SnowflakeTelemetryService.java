@@ -12,7 +12,6 @@ import net.snowflake.client.internal.jdbc.telemetry.TelemetryUtil;
 import net.snowflake.client.jdbc.internal.fasterxml.jackson.databind.JsonNode;
 import net.snowflake.client.jdbc.internal.fasterxml.jackson.databind.ObjectMapper;
 import net.snowflake.client.jdbc.internal.fasterxml.jackson.databind.node.ObjectNode;
-import org.apache.kafka.common.utils.AppInfoParser;
 
 /**
  * Abstract class handling basics of sending telemetry information to snowflake. Please note, this
@@ -83,7 +82,7 @@ public abstract class SnowflakeTelemetryService {
     String jdkDistribution = System.getProperty("java.vendor");
 
     dataObjectNode.put(START_TIME, startTime);
-    dataObjectNode.put(KAFKA_VERSION, AppInfoParser.getVersion());
+    dataObjectNode.put(KAFKA_VERSION, KafkaVersionResolver.getKafkaVersion());
     dataObjectNode.put(JDK_VERSION, jdkVersion);
     dataObjectNode.put(JDK_DISTRIBUTION, jdkDistribution);
     addUserConnectorPropertiesToDataNode(userProvidedConfig, dataObjectNode);
