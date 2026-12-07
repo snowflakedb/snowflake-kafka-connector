@@ -16,6 +16,7 @@ import com.snowflake.kafka.connector.builder.SinkRecordBuilder;
 import com.snowflake.kafka.connector.config.SinkTaskConfig;
 import com.snowflake.kafka.connector.config.SinkTaskConfigTestBuilder;
 import com.snowflake.kafka.connector.config.SnowflakeValidation;
+import com.snowflake.kafka.connector.dlq.KafkaRecordErrorReporter;
 import com.snowflake.kafka.connector.internal.SnowflakeConnectionService;
 import com.snowflake.kafka.connector.internal.metrics.TaskMetrics;
 import com.snowflake.kafka.connector.internal.streaming.channel.TopicPartitionChannel;
@@ -23,6 +24,7 @@ import com.snowflake.kafka.connector.internal.streaming.telemetry.SnowflakeTelem
 import com.snowflake.kafka.connector.internal.streaming.v2.SnowpipeStreamingPartitionChannel;
 import com.snowflake.kafka.connector.internal.streaming.v2.channel.PartitionOffsetTracker;
 import com.snowflake.kafka.connector.internal.streaming.v2.client.StreamingClientFactory;
+import com.snowflake.kafka.connector.internal.streaming.v2.client.StreamingClientPools;
 import com.snowflake.kafka.connector.internal.streaming.v2.service.BatchOffsetFetcher;
 import com.snowflake.kafka.connector.internal.streaming.v2.service.PartitionChannelManager;
 import com.snowflake.kafka.connector.internal.streaming.v2.service.ThreadPools;
@@ -38,6 +40,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Consumer;
@@ -127,6 +130,73 @@ class SnowflakeSinkServiceV2CommitAfterRewindTest {
         0,
         offsetKafkaConnectCommits(service),
         "rows 0-79 were dropped with the old channel, so Kafka must not commit past 0");
+  }
+
+  @Test
+  void rebuiltChannelWithoutTokenDoesNotCommitPastDroppedRows() throws Exception {
+    long failingOffset = 80;
+    CountDownLatch rebuiltChannelMayOpen = new CountDownLatch(1);
+    SnowflakeStreamingIngestChannel firstSdkChannel = sdkChannel(failingOffset);
+    SnowflakeStreamingIngestChannel rebuiltSdkChannel = sdkChannel(Long.MAX_VALUE);
+    SnowflakeStreamingIngestClient client = mock(SnowflakeStreamingIngestClient.class);
+    when(client.getChannelStatus(any()))
+        .thenAnswer(
+            invocation ->
+                new ChannelStatusBatch(Map.of(channelName, statusWithoutToken(channelName))));
+    when(client.openChannel(channelName, null))
+        .thenReturn(new OpenChannelResult(firstSdkChannel, statusWithoutToken(channelName)))
+        .thenThrow(new SFException("InternalError", "simulated reopen failure", 500, ""))
+        .thenAnswer(
+            invocation -> {
+              rebuiltChannelMayOpen.await();
+              return new OpenChannelResult(rebuiltSdkChannel, statusWithoutToken(channelName));
+            });
+    StreamingClientFactory.setStreamingClientSupplier(
+        (clientName, dbName, schemaName, pipeName, properties) -> client);
+    SinkTaskConfig config = config();
+    ThreadPools.registerTask(connectorName, config);
+    SnowflakeConnectionService connection = mock(SnowflakeConnectionService.class);
+    when(connection.tableExist(any())).thenReturn(true);
+    PartitionChannelManager channelManager =
+        new PartitionChannelManager(
+            mock(SnowflakeTelemetryService.class),
+            config,
+            mock(KafkaRecordErrorReporter.class),
+            sinkTaskContext,
+            Optional.empty(),
+            TaskMetrics.noop(),
+            connection);
+    SnowflakeSinkServiceV2 service = service(config, channelManager, connection);
+    try {
+      service.startPartitions(Set.of(tp));
+      channelManager.awaitAllPartitions();
+
+      // Rows 0-79 are appended, row 80 fails, and the reopen fails too.
+      service.insert(records(0, 85));
+      assertEquals(
+          failingOffset, sinkTaskContext.offset(tp), "the batch rewinds to the failed row");
+
+      // The next batch finds the channel failed and builds a new one, which is still opening.
+      service.insert(records(failingOffset, 85));
+      assertEquals(failingOffset, sinkTaskContext.offset(tp));
+      assertEquals(
+          0,
+          offsetKafkaConnectCommits(service),
+          "while the new channel opens, Kafka must not commit past the rows the old one dropped");
+
+      rebuiltChannelMayOpen.countDown();
+      channelManager.awaitAllPartitions();
+      assertEquals(
+          0,
+          offsetKafkaConnectCommits(service),
+          "the new channel has no token, so Kafka must not commit past the dropped rows");
+
+      service.insert(records(failingOffset, 85));
+      assertEquals(0, sinkTaskContext.offset(tp), "the new channel replays the dropped rows");
+    } finally {
+      rebuiltChannelMayOpen.countDown();
+      StreamingClientPools.closeTaskClients(connectorName, "0");
+    }
   }
 
   /**
@@ -229,7 +299,13 @@ class SnowflakeSinkServiceV2CommitAfterRewindTest {
 
   private SnowflakeSinkServiceV2 service(
       SinkTaskConfig config, PartitionChannelManager channelManager) {
-    SnowflakeConnectionService connection = mock(SnowflakeConnectionService.class);
+    return service(config, channelManager, mock(SnowflakeConnectionService.class));
+  }
+
+  private SnowflakeSinkServiceV2 service(
+      SinkTaskConfig config,
+      PartitionChannelManager channelManager,
+      SnowflakeConnectionService connection) {
     when(connection.isClosed()).thenReturn(false);
     BatchOffsetFetcher fetcher =
         new BatchOffsetFetcher(connectorName, "0", config, fetchExecutor, TaskMetrics.noop());

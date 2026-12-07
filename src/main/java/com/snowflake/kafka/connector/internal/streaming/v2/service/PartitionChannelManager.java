@@ -1,5 +1,7 @@
 package com.snowflake.kafka.connector.internal.streaming.v2.service;
 
+import static com.snowflake.kafka.connector.internal.streaming.channel.TopicPartitionChannel.NO_OFFSET_TOKEN_REGISTERED_IN_SNOWFLAKE;
+
 import com.google.common.annotations.VisibleForTesting;
 import com.snowflake.ingest.streaming.SnowflakeStreamingIngestClient;
 import com.snowflake.kafka.connector.Utils;
@@ -44,11 +46,19 @@ public class PartitionChannelManager {
   /**
    * Creates a {@link TopicPartitionChannel} for a single partition during {@link #startPartitions}.
    * Production code uses {@link #buildChannel}; tests inject a lambda.
+   *
+   * <p>{@code offsetSafeToCommit} is the {@link
+   * TopicPartitionChannel#getOffsetSafeToCommitWithoutStatus()} of the channel being replaced, or
+   * {@link TopicPartitionChannel#NO_OFFSET_TOKEN_REGISTERED_IN_SNOWFLAKE} if there is none.
    */
   @FunctionalInterface
   interface PartitionChannelBuilder {
     TopicPartitionChannel build(
-        TopicPartition topicPartition, String tableName, String channelName, String pipeName);
+        TopicPartition topicPartition,
+        String tableName,
+        String channelName,
+        String pipeName,
+        long offsetSafeToCommit);
   }
 
   private final SnowflakeTelemetryService telemetryService;
@@ -160,8 +170,15 @@ public class PartitionChannelManager {
           tableName,
           pipeName);
 
+      // A channel replaced while its partition stays assigned may have dropped rows that Kafka has
+      // not replayed yet, so the new channel inherits the offset the old one knew was safe.
+      final long offsetSafeToCommit =
+          getChannel(channelName)
+              .map(TopicPartitionChannel::getOffsetSafeToCommitWithoutStatus)
+              .orElse(NO_OFFSET_TOKEN_REGISTERED_IN_SNOWFLAKE);
       final TopicPartitionChannel partitionChannel =
-          partitionChannelBuilder.build(topicPartition, tableName, channelName, pipeName);
+          partitionChannelBuilder.build(
+              topicPartition, tableName, channelName, pipeName, offsetSafeToCommit);
 
       partitionChannels.put(channelName, partitionChannel);
       LOGGER.info("Successfully created streaming channel: {}", channelName);
@@ -169,7 +186,11 @@ public class PartitionChannelManager {
   }
 
   private TopicPartitionChannel buildChannel(
-      TopicPartition topicPartition, String tableName, String channelName, String pipeName) {
+      TopicPartition topicPartition,
+      String tableName,
+      String channelName,
+      String pipeName,
+      long offsetSafeToCommit) {
 
     final StreamingErrorHandler streamingErrorHandler =
         new StreamingErrorHandler(taskConfig, kafkaRecordErrorReporter, telemetryService);
@@ -196,6 +217,7 @@ public class PartitionChannelManager {
                 taskMetrics);
     final PartitionOffsetTracker offsetTracker =
         new PartitionOffsetTracker(channelName, onOffsetReset);
+    offsetTracker.setLatestConsumerGroupOffset(offsetSafeToCommit);
 
     final SnowflakeTelemetryChannelStatus telemetryChannelStatus =
         new SnowflakeTelemetryChannelStatus(

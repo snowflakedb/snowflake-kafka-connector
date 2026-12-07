@@ -77,7 +77,9 @@ public class PartitionOffsetTracker {
 
   /**
    * Sets both persisted and processed offsets from the Snowflake-committed offset. If the committed
-   * offset is valid, fires {@link #onOffsetReset} with {@code committedOffset + 1}.
+   * offset is valid, fires {@link #onOffsetReset} with {@code committedOffset + 1}. Otherwise, if a
+   * consumer group offset was set before initialization, fires it with that offset, so rows before
+   * it that never reached Snowflake are replayed.
    */
   public void initializeFromSnowflake(long committedOffset) {
     LOGGER.info(
@@ -87,8 +89,15 @@ public class PartitionOffsetTracker {
     LOGGER.info("Initializing processedOffset=[{}], channel=[{}]", committedOffset, channelName);
     this.processedOffset.set(committedOffset);
 
+    long consumerGroupOffset = currentConsumerGroupOffset.get();
     if (committedOffset != NO_OFFSET_TOKEN_REGISTERED_IN_SNOWFLAKE) {
       onOffsetReset.accept(committedOffset + 1L);
+    } else if (consumerGroupOffset != NO_OFFSET_TOKEN_REGISTERED_IN_SNOWFLAKE) {
+      LOGGER.info(
+          "TopicPartitionChannel:{}, offset token is NULL, resuming from consumer group offset {}",
+          channelName,
+          consumerGroupOffset);
+      onOffsetReset.accept(consumerGroupOffset);
     } else {
       LOGGER.info(
           "TopicPartitionChannel:{}, offset token is NULL, will rely on Kafka to send us the"
