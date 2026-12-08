@@ -206,6 +206,19 @@ public class SnowflakeSinkTaskMetricsTest {
   }
 
   @Test
+  public void testInflightCapPauseCounterIsRegisteredAndCounts() {
+    createMetrics();
+    metrics.incInflightCapPauseCount();
+    metrics.incInflightCapPauseCount();
+    assertEquals(
+        2,
+        metricRegistry
+            .getCounters()
+            .get(taskMetricName(PREFIX, TASK_SUB_DOMAIN, INFLIGHT_CAP_PAUSE_COUNT))
+            .getCount());
+  }
+
+  @Test
   public void testChannelOpenCount() {
     createMetrics();
     metrics.channelOpenCount().inc();
