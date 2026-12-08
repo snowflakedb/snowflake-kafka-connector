@@ -1,5 +1,6 @@
 package com.snowflake.kafka.connector.internal.streaming;
 
+import static com.snowflake.kafka.connector.internal.streaming.channel.TopicPartitionChannel.NO_OFFSET_TOKEN_REGISTERED_IN_SNOWFLAKE;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -179,6 +180,30 @@ class SnowflakeSinkServiceV2Test {
     Set<TopicPartition> passedPartitions = captor.getValue();
     assertEquals(1, passedPartitions.size());
     assertTrue(passedPartitions.contains(tpReady));
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  void getCommittedOffsetsReportsSafeOffsetOfInitializingPartitionWithoutFetchingStatus() {
+    TopicPartition tpInit = new TopicPartition(TOPIC, 0);
+    TopicPartition tpReady = new TopicPartition(TOPIC, 1);
+
+    TopicPartitionChannel initChannel = mockChannel("ch_0", true);
+    when(initChannel.getOffsetSafeToCommitWithoutStatus()).thenReturn(7L);
+    TopicPartitionChannel readyChannel = mockChannel("ch_1", false);
+
+    when(mockChannelManager.getChannel(tpInit)).thenReturn(Optional.of(initChannel));
+    when(mockChannelManager.getChannel(tpReady)).thenReturn(Optional.of(readyChannel));
+    when(mockBatchOffsetFetcher.getCommittedOffsets(any(), any(Function.class)))
+        .thenReturn(Map.of(tpReady, 42L));
+
+    Map<TopicPartition, Long> result =
+        service.getCommittedOffsets(new HashSet<>(Arrays.asList(tpInit, tpReady)));
+
+    assertEquals(Map.of(tpInit, 7L, tpReady, 42L), result);
+    ArgumentCaptor<Set<TopicPartition>> captor = ArgumentCaptor.forClass(Set.class);
+    verify(mockBatchOffsetFetcher).getCommittedOffsets(captor.capture(), any(Function.class));
+    assertEquals(Set.of(tpReady), captor.getValue());
   }
 
   @Test
@@ -867,6 +892,8 @@ class SnowflakeSinkServiceV2Test {
     when(channel.isInitializing()).thenReturn(initializing);
     when(channel.isChannelClosed()).thenReturn(false);
     when(channel.insertRecord(any())).thenReturn(true);
+    when(channel.getOffsetSafeToCommitWithoutStatus())
+        .thenReturn(NO_OFFSET_TOKEN_REGISTERED_IN_SNOWFLAKE);
     return channel;
   }
 

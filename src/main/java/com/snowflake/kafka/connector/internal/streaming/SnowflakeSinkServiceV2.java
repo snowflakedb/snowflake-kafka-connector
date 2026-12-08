@@ -658,14 +658,26 @@ public class SnowflakeSinkServiceV2 implements SnowflakeSinkService {
   public Map<TopicPartition, Long> getCommittedOffsets(
       final Collection<TopicPartition> partitions) {
 
-    // Skip partitions for which the partition-channel bridge is currently being initialized.
+    // A channel that is still opening has no status to fetch. It still reports the offset it knows
+    // is safe, because Kafka Connect commits a partition left out of preCommit at its last rewind
+    // target, which can be past rows that never reached Snowflake.
     Set<TopicPartition> initializingPartitions = currentlyInitializing(partitions);
+    Map<TopicPartition, Long> initializingOffsets = new HashMap<>();
+    for (TopicPartition tp : initializingPartitions) {
+      channelManager
+          .getChannel(tp)
+          .map(TopicPartitionChannel::getOffsetSafeToCommitWithoutStatus)
+          .filter(offset -> offset != NO_OFFSET_TOKEN_REGISTERED_IN_SNOWFLAKE)
+          .ifPresent(offset -> initializingOffsets.put(tp, offset));
+    }
     if (!initializingPartitions.isEmpty()) {
       LOGGER.info(
-          "Skipping preCommit for {}/{} partitions that are currently being initialized: {}",
+          "Skipping status fetch for {}/{} partitions that are currently being initialized: {},"
+              + " reporting safe offsets {}",
           initializingPartitions.size(),
           partitions.size(),
-          initializingPartitions);
+          initializingPartitions,
+          initializingOffsets);
     }
 
     Set<TopicPartition> partitionsToFetchOffsetsFor =
@@ -673,8 +685,12 @@ public class SnowflakeSinkServiceV2 implements SnowflakeSinkService {
             .filter(tp -> !initializingPartitions.contains(tp))
             .collect(Collectors.toSet());
 
-    return batchOffsetFetcher.getCommittedOffsets(
-        partitionsToFetchOffsetsFor, channelManager::getChannel);
+    Map<TopicPartition, Long> result =
+        new HashMap<>(
+            batchOffsetFetcher.getCommittedOffsets(
+                partitionsToFetchOffsetsFor, channelManager::getChannel));
+    result.putAll(initializingOffsets);
+    return result;
   }
 
   @Override

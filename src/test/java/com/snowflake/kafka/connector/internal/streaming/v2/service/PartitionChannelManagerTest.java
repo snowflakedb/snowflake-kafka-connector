@@ -1,5 +1,6 @@
 package com.snowflake.kafka.connector.internal.streaming.v2.service;
 
+import static com.snowflake.kafka.connector.internal.streaming.channel.TopicPartitionChannel.NO_OFFSET_TOKEN_REGISTERED_IN_SNOWFLAKE;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -30,9 +31,11 @@ import com.snowflake.kafka.connector.internal.streaming.channel.TopicPartitionCh
 import com.snowflake.kafka.connector.internal.streaming.v2.SnowpipeStreamingPartitionChannel;
 import com.snowflake.kafka.connector.internal.streaming.v2.client.StreamingClientPools;
 import com.snowflake.kafka.connector.internal.telemetry.SnowflakeTelemetryService;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -58,7 +61,7 @@ class PartitionChannelManagerTest {
     createdChannels = new HashMap<>();
 
     PartitionChannelManager.PartitionChannelBuilder trackingBuilder =
-        (topicPartition, tableName, channelName, pipeName) -> {
+        (topicPartition, tableName, channelName, pipeName, offsetSafeToCommit) -> {
           TopicPartitionChannel channel = mock(TopicPartitionChannel.class);
           when(channel.getChannelName()).thenReturn(channelName);
           when(channel.getPipeName()).thenReturn(pipeName);
@@ -101,7 +104,7 @@ class PartitionChannelManagerTest {
   void startPartitionsPassesCorrectNamesToBuilder() {
     Map<String, String> capturedArgs = new HashMap<>();
     PartitionChannelManager.PartitionChannelBuilder capturingBuilder =
-        (topicPartition, tableName, channelName, pipeName) -> {
+        (topicPartition, tableName, channelName, pipeName, offsetSafeToCommit) -> {
           capturedArgs.put("tableName", tableName);
           capturedArgs.put("channelName", channelName);
           capturedArgs.put("pipeName", pipeName);
@@ -132,7 +135,7 @@ class PartitionChannelManagerTest {
 
     Map<String, String> capturedArgs = new HashMap<>();
     PartitionChannelManager.PartitionChannelBuilder capturingBuilder =
-        (topicPartition, tableName, channelName, pipeName) -> {
+        (topicPartition, tableName, channelName, pipeName, offsetSafeToCommit) -> {
           capturedArgs.put("tableName", tableName);
           capturedArgs.put("pipeName", pipeName);
           TopicPartitionChannel channel = mock(TopicPartitionChannel.class);
@@ -151,6 +154,53 @@ class PartitionChannelManagerTest {
 
     assertEquals("mapped_table", capturedArgs.get("tableName"));
     assertEquals("pipe_mapped_table", capturedArgs.get("pipeName"));
+  }
+
+  @Test
+  void startPartitionsPassesNoSafeOffsetForNewPartition() {
+    List<Long> capturedOffsets = new ArrayList<>();
+    PartitionChannelManager capturingManager =
+        new PartitionChannelManager(
+            testConfig(Collections.emptyMap()), offsetCapturingBuilder(capturedOffsets, 17));
+
+    capturingManager.startPartitions(
+        Collections.singletonList(new TopicPartition(TOPIC, 0)),
+        Collections.singletonMap(TOPIC, "pipe_" + TOPIC));
+
+    assertEquals(List.of(NO_OFFSET_TOKEN_REGISTERED_IN_SNOWFLAKE), capturedOffsets);
+  }
+
+  @Test
+  void startPartitionsPassesReplacedChannelSafeOffsetToRebuiltChannel() {
+    List<Long> capturedOffsets = new ArrayList<>();
+    PartitionChannelManager capturingManager =
+        new PartitionChannelManager(
+            testConfig(Collections.emptyMap()), offsetCapturingBuilder(capturedOffsets, 17));
+    TopicPartition tp = new TopicPartition(TOPIC, 0);
+    Map<String, String> tableToPipe = Collections.singletonMap(TOPIC, "pipe_" + TOPIC);
+
+    capturingManager.startPartitions(Collections.singletonList(tp), tableToPipe);
+    capturingManager.startPartitions(Collections.singletonList(tp), tableToPipe);
+
+    assertEquals(List.of(NO_OFFSET_TOKEN_REGISTERED_IN_SNOWFLAKE, 17L), capturedOffsets);
+  }
+
+  @Test
+  void startPartitionsAfterCloseDoesNotInheritSafeOffset() {
+    List<Long> capturedOffsets = new ArrayList<>();
+    PartitionChannelManager capturingManager =
+        new PartitionChannelManager(
+            testConfig(Collections.emptyMap()), offsetCapturingBuilder(capturedOffsets, 17));
+    TopicPartition tp = new TopicPartition(TOPIC, 0);
+    Map<String, String> tableToPipe = Collections.singletonMap(TOPIC, "pipe_" + TOPIC);
+
+    capturingManager.startPartitions(Collections.singletonList(tp), tableToPipe);
+    capturingManager.close(Collections.singletonList(tp));
+    capturingManager.startPartitions(Collections.singletonList(tp), tableToPipe);
+
+    assertEquals(
+        List.of(NO_OFFSET_TOKEN_REGISTERED_IN_SNOWFLAKE, NO_OFFSET_TOKEN_REGISTERED_IN_SNOWFLAKE),
+        capturedOffsets);
   }
 
   // --- getChannel ---
@@ -438,6 +488,22 @@ class PartitionChannelManagerTest {
       ThreadPools.closeForTask(CONNECTOR_NAME);
     }
     return conn;
+  }
+
+  /**
+   * Records the safe offset each build receives and returns channels that report {@code
+   * channelSafeOffset} as their own.
+   */
+  private static PartitionChannelManager.PartitionChannelBuilder offsetCapturingBuilder(
+      List<Long> capturedOffsets, long channelSafeOffset) {
+    return (topicPartition, tableName, channelName, pipeName, offsetSafeToCommit) -> {
+      capturedOffsets.add(offsetSafeToCommit);
+      TopicPartitionChannel channel = mock(TopicPartitionChannel.class);
+      when(channel.getChannelName()).thenReturn(channelName);
+      when(channel.getOffsetSafeToCommitWithoutStatus()).thenReturn(channelSafeOffset);
+      when(channel.closeChannelAsync()).thenReturn(CompletableFuture.completedFuture(null));
+      return channel;
+    };
   }
 
   private void startSinglePartition(TopicPartition topicPartition) {

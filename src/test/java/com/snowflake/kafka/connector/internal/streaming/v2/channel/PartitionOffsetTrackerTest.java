@@ -3,12 +3,46 @@ package com.snowflake.kafka.connector.internal.streaming.v2.channel;
 import static com.snowflake.kafka.connector.internal.streaming.channel.TopicPartitionChannel.NO_OFFSET_TOKEN_REGISTERED_IN_SNOWFLAKE;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
+import java.util.ArrayList;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 
 class PartitionOffsetTrackerTest {
 
   private PartitionOffsetTracker newTracker() {
     return new PartitionOffsetTracker("test-channel", offset -> {});
+  }
+
+  @Test
+  void initializeWithoutTokenResumesFromConsumerGroupOffsetSetBeforehand() {
+    List<Long> resets = new ArrayList<>();
+    PartitionOffsetTracker tracker = new PartitionOffsetTracker("test-channel", resets::add);
+    tracker.setLatestConsumerGroupOffset(42);
+
+    tracker.initializeFromSnowflake(NO_OFFSET_TOKEN_REGISTERED_IN_SNOWFLAKE);
+
+    assertEquals(List.of(42L), resets);
+  }
+
+  @Test
+  void initializeWithoutTokenOrConsumerGroupOffsetDoesNotReset() {
+    List<Long> resets = new ArrayList<>();
+    PartitionOffsetTracker tracker = new PartitionOffsetTracker("test-channel", resets::add);
+
+    tracker.initializeFromSnowflake(NO_OFFSET_TOKEN_REGISTERED_IN_SNOWFLAKE);
+
+    assertEquals(List.of(), resets);
+  }
+
+  @Test
+  void initializeWithTokenResumesAfterTokenEvenWithConsumerGroupOffset() {
+    List<Long> resets = new ArrayList<>();
+    PartitionOffsetTracker tracker = new PartitionOffsetTracker("test-channel", resets::add);
+    tracker.setLatestConsumerGroupOffset(42);
+
+    tracker.initializeFromSnowflake(9);
+
+    assertEquals(List.of(10L), resets);
   }
 
   @Test
