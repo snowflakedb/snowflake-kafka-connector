@@ -755,9 +755,14 @@ class SnowpipeStreamingPartitionChannelTest {
     InOrder inOrder = inOrder(trackingClient, mockTaskMetrics);
     inOrder
         .verify(trackingClient)
-        .evolveSchema(eq(SchemaType.KAFKA_CONNECT), schemaJson.capture(), eq(false));
+        .evolveSchema(
+            eq(SchemaType.KAFKA_CONNECT),
+            schemaJson.capture(),
+            eq(false),
+            eq(channel.getChannel().getChannelName()),
+            eq("0"));
     inOrder.verify(mockTaskMetrics, times(2)).markRecordsAppended(1L);
-    verify(trackingClient, times(1)).evolveSchema(any(), any(), eq(false));
+    verify(trackingClient, times(1)).evolveSchema(any(), any(), eq(false), any(), any());
     assertTrue(schemaJson.getValue().contains("\"field\":\"ID\""), schemaJson.getValue());
   }
 
@@ -784,7 +789,7 @@ class SnowpipeStreamingPartitionChannelTest {
             .withOffset(0)
             .build());
 
-    verify(trackingClient, never()).evolveSchema(any(), any(), eq(false));
+    verify(trackingClient, never()).evolveSchema(any(), any(), eq(false), any(), any());
   }
 
   @Test
@@ -799,7 +804,7 @@ class SnowpipeStreamingPartitionChannelTest {
     channel.insertRecord(buildStructRecord(2));
 
     assertEquals(2, trackingClientSupplier.getTotalChannelsCreated());
-    verify(trackingClient, times(2)).evolveSchema(any(), any(), eq(false));
+    verify(trackingClient, times(2)).evolveSchema(any(), any(), eq(false), any(), any());
   }
 
   private static final Schema STRUCT_SCHEMA =

@@ -71,7 +71,9 @@ public class PipeSchemaEvolver {
             client.evolveSchema(
                 SchemaType.KAFKA_CONNECT,
                 ConnectSchemaJson.toJson(columnSchema).toString(),
-                /* normalizeColumnNames= */ false);
+                /* normalizeColumnNames= */ false,
+                channelName,
+                Long.toString(offset));
         LOGGER.info(
             "Evolved schema for pipe {} at channel {} offset {}: added={}, alreadyPresent={},"
                 + " madeNullable={}",

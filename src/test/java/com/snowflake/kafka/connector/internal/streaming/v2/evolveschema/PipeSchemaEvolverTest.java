@@ -17,6 +17,7 @@ import com.snowflake.ingest.streaming.SnowflakeStreamingIngestClient;
 import org.apache.kafka.connect.data.Schema;
 import org.apache.kafka.connect.data.SchemaBuilder;
 import org.junit.jupiter.api.Test;
+import org.mockito.verification.VerificationMode;
 
 class PipeSchemaEvolverTest {
 
@@ -29,18 +30,23 @@ class PipeSchemaEvolverTest {
     evolver.evolveIfNeeded(clientP, "P", "C", 0, null, null);
     evolver.evolveIfNeeded(clientP, "P", "C", 0, Schema.STRING_SCHEMA, Schema.STRING_SCHEMA);
 
-    verify(clientP, never()).evolveSchema(any(), anyString(), anyBoolean());
+    verifyEvolveCalls(clientP, never());
   }
 
   @Test
-  void sendsColumnSchemaAsKafkaConnectWithoutNormalizingNames() {
+  void sendsColumnSchemaAsKafkaConnectWithChannelAndOffset() {
     Schema value = struct("id");
     Schema column = struct("ID");
 
     evolver.evolveIfNeeded(clientP, "P", "C", 42, value, column);
 
     verify(clientP)
-        .evolveSchema(SchemaType.KAFKA_CONNECT, ConnectSchemaJson.toJson(column).toString(), false);
+        .evolveSchema(
+            SchemaType.KAFKA_CONNECT,
+            ConnectSchemaJson.toJson(column).toString(),
+            false,
+            "C",
+            "42");
   }
 
   @Test
@@ -56,14 +62,14 @@ class PipeSchemaEvolverTest {
     evolver.evolveIfNeeded(clientP, "P", "C0", 4, a, a);
     evolver.evolveIfNeeded(clientQ, "Q", "C2", 0, a, a);
 
-    verify(clientP, times(2)).evolveSchema(any(), anyString(), anyBoolean());
-    verify(clientQ, times(1)).evolveSchema(any(), anyString(), anyBoolean());
+    verifyEvolveCalls(clientP, times(2));
+    verifyEvolveCalls(clientQ, times(1));
   }
 
   @Test
   void failedCallIsRetriedOnNextRecord() {
     Schema a = struct("a");
-    when(clientP.evolveSchema(any(), anyString(), anyBoolean()))
+    when(clientP.evolveSchema(any(), anyString(), anyBoolean(), anyString(), anyString()))
         .thenThrow(new SFException("SfApiUserError", "declined", 400, "Bad Request"))
         .thenReturn(mock(EvolveSchemaResult.class));
 
@@ -71,7 +77,7 @@ class PipeSchemaEvolverTest {
         .isThrownBy(() -> evolver.evolveIfNeeded(clientP, "P", "C", 0, a, a));
     evolver.evolveIfNeeded(clientP, "P", "C", 0, a, a);
 
-    verify(clientP, times(2)).evolveSchema(any(), anyString(), anyBoolean());
+    verifyEvolveCalls(clientP, times(2));
   }
 
   @Test
@@ -84,8 +90,8 @@ class PipeSchemaEvolverTest {
     evolver.evolveIfNeeded(clientP, "P", "C", 1, a, a);
     evolver.evolveIfNeeded(clientQ, "Q", "C", 1, a, a);
 
-    verify(clientP, times(2)).evolveSchema(any(), anyString(), anyBoolean());
-    verify(clientQ, times(1)).evolveSchema(any(), anyString(), anyBoolean());
+    verifyEvolveCalls(clientP, times(2));
+    verifyEvolveCalls(clientQ, times(1));
   }
 
   @Test
@@ -98,13 +104,17 @@ class PipeSchemaEvolverTest {
     }
     evolver.evolveIfNeeded(clientP, "P", "C", 0, first, first);
 
-    verify(clientP, times(PipeSchemaEvolver.MAX_SCHEMAS_PER_PIPE + 2))
-        .evolveSchema(any(), anyString(), anyBoolean());
+    verifyEvolveCalls(clientP, times(PipeSchemaEvolver.MAX_SCHEMAS_PER_PIPE + 2));
+  }
+
+  private static void verifyEvolveCalls(
+      SnowflakeStreamingIngestClient client, VerificationMode mode) {
+    verify(client, mode).evolveSchema(any(), anyString(), anyBoolean(), anyString(), anyString());
   }
 
   private static SnowflakeStreamingIngestClient clientReturning() {
     SnowflakeStreamingIngestClient client = mock(SnowflakeStreamingIngestClient.class);
-    when(client.evolveSchema(any(), anyString(), anyBoolean()))
+    when(client.evolveSchema(any(), anyString(), anyBoolean(), anyString(), anyString()))
         .thenReturn(mock(EvolveSchemaResult.class));
     return client;
   }
