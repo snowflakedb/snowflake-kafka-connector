@@ -240,8 +240,8 @@ public class PipeSchemaEvolver {
 
   /**
    * Forgets the schemas evolved for {@code pipe}, those Snowflake rejected, and whether the pipe
-   * supports evolve-schema, so the next record of each schema evolves the table again. Called when a
-   * channel opens or reopens: the table or pipe may have been dropped and recreated.
+   * supports evolve-schema, so the next record of each schema evolves the table again. Called when
+   * a channel opens or reopens: the table or pipe may have been dropped and recreated.
    */
   public void forgetPipe(String pipe) {
     evolvedByPipe.remove(pipe);
