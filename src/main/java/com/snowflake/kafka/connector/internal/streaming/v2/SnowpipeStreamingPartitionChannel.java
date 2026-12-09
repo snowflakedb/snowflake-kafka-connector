@@ -119,43 +119,6 @@ public class SnowpipeStreamingPartitionChannel implements TopicPartitionChannel 
   // (e.g. table.type=none targeting a pre-existing Iceberg v2 table).
   private final boolean recordMetadataIsStructuredObject;
 
-  public SnowpipeStreamingPartitionChannel(
-      String tableName,
-      String channelName,
-      String pipeName,
-      SnowflakeStreamingIngestClient streamingClient,
-      ClientRecreator clientRecreator,
-      ExecutorService openChannelIoExecutor,
-      SnowflakeTelemetryService telemetryService,
-      SnowflakeTelemetryChannelStatus snowflakeTelemetryChannelStatus,
-      PartitionOffsetTracker offsetTracker,
-      SinkTaskConfig taskConfig,
-      StreamingErrorHandler streamingErrorHandler,
-      TaskMetrics taskMetrics,
-      boolean shouldEvolveSchema,
-      boolean isRecordMetadataStructuredObject,
-      SnowflakeConnectionService conn,
-      Optional<String> ssv1ChannelName) {
-    this(
-        tableName,
-        channelName,
-        pipeName,
-        streamingClient,
-        clientRecreator,
-        openChannelIoExecutor,
-        telemetryService,
-        snowflakeTelemetryChannelStatus,
-        offsetTracker,
-        taskConfig,
-        streamingErrorHandler,
-        taskMetrics,
-        shouldEvolveSchema,
-        isRecordMetadataStructuredObject,
-        conn,
-        ssv1ChannelName,
-        Optional.empty());
-  }
-
   /**
    * @param pipeSchemaEvolver when present, each new record value schema is sent to the SDK's {@code
    *     evolveSchema} before the record is appended

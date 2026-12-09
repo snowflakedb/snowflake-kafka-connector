@@ -208,6 +208,7 @@ class SnowflakeSinkServiceV2RecoveryOffsetTest {
             false,
             false,
             mock(SnowflakeConnectionService.class),
+            Optional.empty(),
             Optional.empty());
 
     realChannel.awaitInitialization();

@@ -309,6 +309,7 @@ class StreamingErrorHandlerIT {
         false,
         false,
         mock(SnowflakeConnectionService.class),
+        Optional.empty(),
         Optional.empty());
   }
 }

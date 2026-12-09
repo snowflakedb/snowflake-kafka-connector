@@ -11,8 +11,8 @@ import org.apache.kafka.connect.data.Schema;
 /**
  * Writes a Kafka Connect schema in JsonConverter's schema format ({@code type}, {@code optional},
  * {@code name}, {@code version}, {@code doc}, {@code parameters}, and {@code fields} / {@code
- * items} / {@code keys} / {@code values}), which is what the evolve-schema endpoint expects for
- * {@link EvolveSchemaRequest#SCHEMA_TYPE_KAFKA_CONNECT}.
+ * items} / {@code keys} / {@code values}), which is what the SDK's {@code evolveSchema} expects for
+ * {@link com.snowflake.ingest.streaming.SchemaType#KAFKA_CONNECT}.
  *
  * <p>Default values are omitted: they don't affect column types.
  */

@@ -286,6 +286,7 @@ class SnowpipeStreamingPartitionChannelTest {
             false,
             false,
             null,
+            Optional.empty(),
             Optional.empty());
 
     assertTrue(
@@ -912,6 +913,7 @@ class SnowpipeStreamingPartitionChannelTest {
         shouldEvolveSchema,
         false,
         mockConnService,
+        Optional.empty(),
         Optional.empty());
   }
 
@@ -1011,6 +1013,7 @@ class SnowpipeStreamingPartitionChannelTest {
             true,
             false,
             mockConnService,
+            Optional.empty(),
             Optional.empty());
 
     SinkRecord record = buildValidRecord(0);
@@ -1156,9 +1159,8 @@ class SnowpipeStreamingPartitionChannelTest {
         false,
         false,
         mockConn,
-        migrationMode == Ssv1MigrationMode.SKIP
-            ? Optional.empty()
-            : Optional.of(SSV1_CHANNEL_NAME));
+        migrationMode == Ssv1MigrationMode.SKIP ? Optional.empty() : Optional.of(SSV1_CHANNEL_NAME),
+        Optional.empty());
   }
 
   @Test

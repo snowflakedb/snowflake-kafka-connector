@@ -269,6 +269,7 @@ class SnowflakeSinkServiceV2CommitAfterRewindTest {
             false,
             false,
             mock(SnowflakeConnectionService.class),
+            Optional.empty(),
             Optional.empty());
     channel.awaitInitialization();
     return channel;
