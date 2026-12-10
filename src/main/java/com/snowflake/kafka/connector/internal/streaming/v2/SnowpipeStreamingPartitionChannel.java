@@ -282,13 +282,14 @@ public class SnowpipeStreamingPartitionChannel implements TopicPartitionChannel 
 
   /**
    * Evolves the pipe's table to {@code record}'s schema. A request Snowflake declines ({@code
-   * SfApiUserError}: an invalid schema, or a pipe, table, or channel it can't find) sends the
-   * record to the error handler, except for a pipe that doesn't support evolve-schema, whose
-   * records are appended as they are. A client-invalid error reopens the channel, which recreates
-   * the client. Exhausted retries leave the record for redelivery and pause calls for the task's
-   * other channels, so a Snowflake outage costs one blocking call per pause; after {@link
-   * PipeSchemaEvolver#MAX_CONSECUTIVE_RETRIES_EXHAUSTED} in a row the task fails. Any other failure
-   * fails the task.
+   * SfApiUserError}: an invalid schema, schema evolution off on the table, or a missing privilege)
+   * sends the record to the error handler, except for a pipe that doesn't support evolve-schema,
+   * whose records are appended as they are. A pipe, table, or channel Snowflake can't find, or a
+   * client-invalid error, reopens the channel and redelivers the record; the reopen recreates the
+   * client and what the connector creates. Exhausted retries leave the record for redelivery and
+   * pause calls for the task's other channels, so a Snowflake outage costs one blocking call per
+   * pause; the {@link PipeSchemaEvolver#MAX_CONSECUTIVE_RETRIES_EXHAUSTED}th in a row fails the
+   * task. Any other failure fails the task.
    */
   private EvolveSchemaStep evolveSchema(SinkRecord kafkaSinkRecord, SnowflakeSinkRecord record) {
     try {
@@ -323,11 +324,11 @@ public class SnowpipeStreamingPartitionChannel implements TopicPartitionChannel 
       }
       if (PipeSchemaEvolver.HTTP_RETRIES_EXHAUSTED_ERROR.equals(e.getErrorCodeName())) {
         int exhausted = pipeSchemaEvolver.get().consecutiveRetriesExhausted();
-        if (exhausted > PipeSchemaEvolver.MAX_CONSECUTIVE_RETRIES_EXHAUSTED) {
+        if (exhausted >= PipeSchemaEvolver.MAX_CONSECUTIVE_RETRIES_EXHAUSTED) {
           throw new ConnectException(
               String.format(
                   "Channel %s: evolve-schema calls ran out of retries %d times in a row",
-                  channelName, PipeSchemaEvolver.MAX_CONSECUTIVE_RETRIES_EXHAUSTED),
+                  channelName, exhausted),
               e);
         }
         LOGGER.warn(
@@ -338,6 +339,20 @@ public class SnowpipeStreamingPartitionChannel implements TopicPartitionChannel 
             exhausted,
             PipeSchemaEvolver.MAX_CONSECUTIVE_RETRIES_EXHAUSTED,
             e.getMessage());
+        snowflakeTelemetryChannelStatus.incEvolveSchemaRedeliveredCount();
+        return EvolveSchemaStep.REDELIVER;
+      }
+      if (PipeSchemaEvolver.isNotFound(e)) {
+        // Records that never reach appendRow wouldn't trigger the reopen that recreates the table
+        // or pipe, so reopen here and redeliver.
+        LOGGER.warn(
+            "Evolve-schema found no pipe, table, or channel for channel {} at offset {} ({}); the"
+                + " channel reopens and the record will be redelivered: {}",
+            channelName,
+            kafkaSinkRecord.kafkaOffset(),
+            e.getSnowflakeErrorCode(),
+            e.getMessage());
+        recoverChannel(e, "EVOLVE_SCHEMA_NOT_FOUND");
         snowflakeTelemetryChannelStatus.incEvolveSchemaRedeliveredCount();
         return EvolveSchemaStep.REDELIVER;
       }

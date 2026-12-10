@@ -73,6 +73,8 @@ import org.apache.kafka.connect.sink.SinkRecord;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 
@@ -784,11 +786,10 @@ class SnowpipeStreamingPartitionChannelTest {
   }
 
   @Test
-  void insertRecord_evolveSchemaPipeNotFound_sendsRecordToErrorHandler() {
+  void insertRecord_evolveSchemaMissingPrivilege_sendsRecordToErrorHandler() {
     SnowpipeStreamingPartitionChannel channel = createEvolveSchemaChannel();
-    // The SDK reports Snowflake's 404s as SfApiUserError too.
     trackingClient.evolveSchemaFailure =
-        sdkError("SfApiUserError", 400, "ERR_PIPE_DOES_NOT_EXIST_OR_NOT_AUTHORIZED");
+        sdkError("SfApiUserError", 400, "ERR_EVOLVE_SCHEMA_MISSING_PRIVILEGE");
     channel.getChannel();
     SinkRecord record = buildStructRecord(0);
 
@@ -869,6 +870,49 @@ class SnowpipeStreamingPartitionChannelTest {
     verify(mockTaskMetrics).markRecordsAppended(1L);
   }
 
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "ERR_PIPE_DOES_NOT_EXIST_OR_NOT_AUTHORIZED",
+        "ERR_TABLE_DOES_NOT_EXIST_NOT_AUTHORIZED",
+        "ERR_EVOLVE_SCHEMA_CHANNEL_NOT_FOUND"
+      })
+  void insertRecord_evolveSchemaNotFound_reopensChannelAndRedelivers(String code) {
+    SnowpipeStreamingPartitionChannel channel = createEvolveSchemaChannel();
+    trackingClient.evolveSchemaFailure = sdkError("SfApiUserError", 404, code);
+    channel.getChannel();
+
+    assertFalse(channel.insertRecord(buildStructRecord(0)));
+    assertEquals(2, trackingClientSupplier.getTotalChannelsCreated());
+    verify(mockErrorHandler, never()).handleError(any(), any());
+    verify(mockTaskMetrics, never()).markRecordsAppended(anyLong());
+
+    // The redelivered record evolves and appends on the reopened channel.
+    trackingClient.evolveSchemaFailure = null;
+    assertTrue(channel.insertRecord(buildStructRecord(0)));
+    verify(mockTaskMetrics).markRecordsAppended(1L);
+  }
+
+  @Test
+  void insertRecord_evolveSchemaDisabledOnTable_sendsEachRecordToErrorHandler() {
+    SnowpipeStreamingPartitionChannel channel = createEvolveSchemaChannel();
+    // ENABLE_SCHEMA_EVOLUTION is off on the table, for example after a failover.
+    trackingClient.evolveSchemaFailure =
+        sdkError("SfApiUserError", 400, "ERR_EVOLVE_SCHEMA_DISABLED_ON_TABLE");
+    channel.getChannel();
+    SinkRecord first = buildStructRecord(0);
+    SinkRecord second = buildStructRecord(1);
+
+    assertTrue(channel.insertRecord(first));
+    assertTrue(channel.insertRecord(second));
+
+    verify(mockErrorHandler).handleError(trackingClient.evolveSchemaFailure, first);
+    verify(mockErrorHandler).handleError(trackingClient.evolveSchemaFailure, second);
+    // Not cached as a rejection of the schema: setting the property again fixes the next record.
+    verify(trackingClient, times(2)).evolveSchema(any(), any(), eq(false), any(), any());
+    verify(mockTaskMetrics, never()).markRecordsAppended(anyLong());
+  }
+
   @Test
   void insertRecord_evolveSchemaRetriesExhausted_pausesCallsForOtherChannels() {
     AtomicLong now = new AtomicLong();
@@ -903,12 +947,19 @@ class SnowpipeStreamingPartitionChannelTest {
     first.getChannel();
     second.getChannel();
 
-    for (int i = 0; i < PipeSchemaEvolver.MAX_CONSECUTIVE_RETRIES_EXHAUSTED; i++) {
+    for (int i = 0; i < PipeSchemaEvolver.MAX_CONSECUTIVE_RETRIES_EXHAUSTED - 1; i++) {
       SnowpipeStreamingPartitionChannel channel = i % 2 == 0 ? first : second;
       assertFalse(channel.insertRecord(buildStructRecord(0)));
       now.addAndGet(PipeSchemaEvolver.RETRIES_EXHAUSTED_PAUSE.toNanos());
     }
-    assertThrows(ConnectException.class, () -> second.insertRecord(buildStructRecord(0)));
+    // The last call allowed in a row fails the task.
+    ConnectException failure =
+        assertThrows(ConnectException.class, () -> second.insertRecord(buildStructRecord(0)));
+    assertTrue(
+        failure
+            .getMessage()
+            .contains(PipeSchemaEvolver.MAX_CONSECUTIVE_RETRIES_EXHAUSTED + " times in a row"),
+        failure.getMessage());
   }
 
   @Test
@@ -919,7 +970,7 @@ class SnowpipeStreamingPartitionChannelTest {
     SFException exhausted = sdkError("HttpRetriesExhaustedError", 500, null);
     trackingClient.evolveSchemaFailure = exhausted;
     channel.getChannel();
-    for (int i = 0; i < PipeSchemaEvolver.MAX_CONSECUTIVE_RETRIES_EXHAUSTED; i++) {
+    for (int i = 0; i < PipeSchemaEvolver.MAX_CONSECUTIVE_RETRIES_EXHAUSTED - 1; i++) {
       assertFalse(channel.insertRecord(buildStructRecord(0)));
       now.addAndGet(PipeSchemaEvolver.RETRIES_EXHAUSTED_PAUSE.toNanos());
     }

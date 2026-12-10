@@ -198,6 +198,28 @@ class PipeSchemaEvolverTest {
   }
 
   @Test
+  void schemaEvolutionOffOnTheTableIsThrownAndAskedAgain() {
+    Schema a = struct("a");
+    SFException disabled =
+        new SFException(
+            PipeSchemaEvolver.SF_API_USER_ERROR,
+            "declined",
+            400,
+            "Bad Request",
+            "ERR_EVOLVE_SCHEMA_DISABLED_ON_TABLE");
+    when(clientP.evolveSchema(any(), anyString(), anyBoolean(), anyString(), anyString()))
+        .thenThrow(disabled)
+        .thenReturn(mock(EvolveSchemaResult.class));
+
+    assertThatExceptionOfType(SFException.class)
+        .isThrownBy(() -> evolver.evolveIfNeeded(clientP, "P", "C", 0, a, a));
+    // After the property is set again, the next record of the schema evolves the table.
+    assertThat(evolver.evolveIfNeeded(clientP, "P", "C", 1, a, a))
+        .isEqualTo(PipeSchemaEvolver.Result.EVOLVED);
+    verifyEvolveCalls(clientP, times(2));
+  }
+
+  @Test
   void forgetPipeCallsAgainForAPipeThatWasNotSupported() {
     Schema a = struct("a");
     when(clientP.evolveSchema(any(), anyString(), anyBoolean(), anyString(), anyString()))

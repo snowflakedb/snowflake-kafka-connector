@@ -72,6 +72,16 @@ public class PipeSchemaEvolver {
    */
   static final String ERR_EVOLVE_SCHEMA_PIPE_NOT_SUPPORTED = "ERR_EVOLVE_SCHEMA_PIPE_NOT_SUPPORTED";
 
+  /**
+   * Snowflake's codes for a pipe, table, or channel it can't find. Reopening the channel recreates
+   * what the connector creates, so these redeliver the record instead of failing it.
+   */
+  private static final Set<String> NOT_FOUND_CODES =
+      Set.of(
+          "ERR_PIPE_DOES_NOT_EXIST_OR_NOT_AUTHORIZED",
+          "ERR_TABLE_DOES_NOT_EXIST_NOT_AUTHORIZED",
+          "ERR_EVOLVE_SCHEMA_CHANNEL_NOT_FOUND");
+
   private final LongSupplier nanoTime;
   private final Map<String, EvolvedSchemas> evolvedByPipe = new ConcurrentHashMap<>();
   // System.nanoTime() before which the evolver is off; 0 when it's on.
@@ -263,6 +273,12 @@ public class PipeSchemaEvolver {
   private static boolean isPipeNotSupported(SFException e) {
     return SF_API_USER_ERROR.equals(e.getErrorCodeName())
         && ERR_EVOLVE_SCHEMA_PIPE_NOT_SUPPORTED.equals(e.getSnowflakeErrorCode());
+  }
+
+  /** Whether {@code e} is Snowflake answering that it can't find the pipe, table, or channel. */
+  public static boolean isNotFound(SFException e) {
+    return SF_API_USER_ERROR.equals(e.getErrorCodeName())
+        && NOT_FOUND_CODES.contains(e.getSnowflakeErrorCode());
   }
 
   /**
