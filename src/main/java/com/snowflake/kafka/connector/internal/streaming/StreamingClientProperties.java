@@ -55,6 +55,9 @@ public class StreamingClientProperties {
   /** SDK client property that turns on the experimental {@code evolveSchema} API. */
   static final String ENABLE_EVOLVE_SCHEMA_API = "enable_evolve_schema_api";
 
+  /** SDK client property that turns on the experimental {@code getInflightUsage} API. */
+  static final String ENABLE_INFLIGHT_USAGE_API = "enable_inflight_usage_api";
+
   private static final KCLogger LOGGER = new KCLogger(StreamingClientProperties.class.getName());
   public final Properties clientProperties;
   public final String clientNamePrefix;
@@ -168,6 +171,11 @@ public class StreamingClientProperties {
     // The SDK's evolveSchema is experimental and off unless the client is created with it on.
     if (PipeSchemaEvolver.isEnabled(config)) {
       clientProperties.put(ENABLE_EVOLVE_SCHEMA_API, "true");
+    }
+    // The task inflight caps read each channel's getInflightUsage(), which the SDK keeps off unless
+    // the client enables it. Without a cap the property is left unset.
+    if (config.getMaxTaskInflightRows() > 0 || config.getMaxTaskInflightBytes() > 0) {
+      clientProperties.put(ENABLE_INFLIGHT_USAGE_API, "true");
     }
 
     // Passwords stay on clientProperties, which is not logged; only parameterOverrides is logged

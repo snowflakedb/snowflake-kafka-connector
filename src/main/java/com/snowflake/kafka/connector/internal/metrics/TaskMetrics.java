@@ -41,6 +41,8 @@ public interface TaskMetrics {
 
   void incBackpressureRewindCount();
 
+  void incInflightCapPauseCount();
+
   // ---- throughput ----
 
   void markPutRecords(long count);
