@@ -438,9 +438,11 @@ public class ConnectorConfigDefinition {
             "Limit on rows this task has sent to Snowpipe Streaming that Snowflake has not yet"
                 + " acknowledged, summed over the task's channels. 0 disables the limit. The task"
                 + " checks it after each batch, so it can exceed the limit by at most one batch,"
-                + " which is at most max.poll.records records (default 500). Requires a"
-                + " snowpipe-streaming SDK that reports inflight usage in process. See the"
-                + " megabytes setting for the pause behavior.",
+                + " which is at most max.poll.records records (default 500). The megabytes"
+                + " limit counts only the serialized row data, so this limit is what bounds the"
+                + " per-row memory overhead when rows are small. Requires a snowpipe-streaming SDK"
+                + " that reports inflight usage in process. See the megabytes setting for the"
+                + " pause behavior.",
             CONNECTOR_CONFIG_DOC,
             7,
             Width.NONE,
