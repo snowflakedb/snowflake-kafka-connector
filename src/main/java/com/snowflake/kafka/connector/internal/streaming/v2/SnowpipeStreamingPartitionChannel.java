@@ -228,15 +228,15 @@ public class SnowpipeStreamingPartitionChannel implements TopicPartitionChannel 
                 recordMetadataIsStructuredObject);
         if (!row.isEmpty()) {
           if (pipeSchemaEvolver.isPresent() && kafkaSinkRecord.value() != null) {
-            pipeSchemaEvolver
-                .get()
-                .evolveIfNeeded(
-                    streamingClient,
-                    pipeName,
-                    channelName,
-                    kafkaOffset,
-                    kafkaSinkRecord.valueSchema(),
-                    record.getSchema());
+            EvolveSchemaStep step = evolveSchema(kafkaSinkRecord, record);
+            if (step == EvolveSchemaStep.REDELIVER) {
+              // processedOffset is not advanced, and the caller rewinds Kafka to this record.
+              return false;
+            }
+            if (step == EvolveSchemaStep.SKIP) {
+              offsetTracker.recordProcessed(kafkaOffset);
+              return true;
+            }
           }
           if (taskConfig.getValidation() == SnowflakeValidation.CLIENT_SIDE
               && rowValidator != null) {
@@ -268,6 +268,108 @@ public class SnowpipeStreamingPartitionChannel implements TopicPartitionChannel 
     } catch (BackpressureException ex) {
       snowflakeTelemetryChannelStatus.incBackpressureRetryCount();
       throw ex;
+    }
+  }
+
+  /** What to do with a record after the evolve-schema call for its schema. */
+  private enum EvolveSchemaStep {
+    APPEND,
+    /** The record went to the error handler and is not appended. */
+    SKIP,
+    /** The call failed transiently; the record is left for Kafka to redeliver. */
+    REDELIVER
+  }
+
+  /**
+   * Evolves the pipe's table to {@code record}'s schema. A request Snowflake declines ({@code
+   * SfApiUserError}: an invalid schema, schema evolution off on the table, or a missing privilege)
+   * sends the record to the error handler, except for a pipe that doesn't support evolve-schema,
+   * whose records are appended as they are. A pipe, table, or channel Snowflake can't find, or a
+   * client-invalid error, reopens the channel and redelivers the record; the reopen recreates the
+   * client and what the connector creates. Exhausted retries leave the record for redelivery and
+   * pause calls for the task's other channels, so a Snowflake outage costs one blocking call per
+   * pause; the {@link PipeSchemaEvolver#MAX_CONSECUTIVE_RETRIES_EXHAUSTED}th in a row fails the
+   * task. Any other failure fails the task.
+   */
+  private EvolveSchemaStep evolveSchema(SinkRecord kafkaSinkRecord, SnowflakeSinkRecord record) {
+    try {
+      // Wait for an open or reopen in flight, which may replace the client, as appendRow does.
+      getChannel();
+      PipeSchemaEvolver.Result result =
+          pipeSchemaEvolver
+              .get()
+              .evolveIfNeeded(
+                  streamingClient,
+                  pipeName,
+                  channelName,
+                  kafkaSinkRecord.kafkaOffset(),
+                  kafkaSinkRecord.valueSchema(),
+                  record.getSchema());
+      if (result == PipeSchemaEvolver.Result.PAUSED) {
+        // An earlier call ran out of retries; leave the record for redelivery without a call.
+        snowflakeTelemetryChannelStatus.incEvolveSchemaRedeliveredCount();
+        return EvolveSchemaStep.REDELIVER;
+      }
+      if (result == PipeSchemaEvolver.Result.EVOLVED) {
+        snowflakeTelemetryChannelStatus.incEvolveSchemaCallCount();
+      } else if (result == PipeSchemaEvolver.Result.NOT_ENABLED) {
+        snowflakeTelemetryChannelStatus.incEvolveSchemaNotEnabledCount();
+      }
+      return EvolveSchemaStep.APPEND;
+    } catch (SFException e) {
+      if (ClientRecreationException.isClientInvalidError(e)) {
+        // Like a client-invalid appendRow: reopening recreates the client and rewinds Kafka.
+        recoverChannel(e, "EVOLVE_SCHEMA_CLIENT_INVALID");
+        return EvolveSchemaStep.REDELIVER;
+      }
+      if (PipeSchemaEvolver.HTTP_RETRIES_EXHAUSTED_ERROR.equals(e.getErrorCodeName())) {
+        int exhausted = pipeSchemaEvolver.get().consecutiveRetriesExhausted();
+        if (exhausted >= PipeSchemaEvolver.MAX_CONSECUTIVE_RETRIES_EXHAUSTED) {
+          throw new ConnectException(
+              String.format(
+                  "Channel %s: evolve-schema calls ran out of retries %d times in a row",
+                  channelName, exhausted),
+              e);
+        }
+        LOGGER.warn(
+            "Evolve-schema failed transiently for channel {} at offset {} ({}/{}); the record will"
+                + " be redelivered, and calls for new schemas pause: {}",
+            channelName,
+            kafkaSinkRecord.kafkaOffset(),
+            exhausted,
+            PipeSchemaEvolver.MAX_CONSECUTIVE_RETRIES_EXHAUSTED,
+            e.getMessage());
+        snowflakeTelemetryChannelStatus.incEvolveSchemaRedeliveredCount();
+        return EvolveSchemaStep.REDELIVER;
+      }
+      if (PipeSchemaEvolver.isNotFound(e)) {
+        // Records that never reach appendRow wouldn't trigger the reopen that recreates the table
+        // or pipe, so reopen here and redeliver.
+        LOGGER.warn(
+            "Evolve-schema found no pipe, table, or channel for channel {} at offset {} ({}); the"
+                + " channel reopens and the record will be redelivered: {}",
+            channelName,
+            kafkaSinkRecord.kafkaOffset(),
+            e.getSnowflakeErrorCode(),
+            e.getMessage());
+        recoverChannel(e, "EVOLVE_SCHEMA_NOT_FOUND");
+        snowflakeTelemetryChannelStatus.incEvolveSchemaRedeliveredCount();
+        return EvolveSchemaStep.REDELIVER;
+      }
+      if (PipeSchemaEvolver.SF_API_USER_ERROR.equals(e.getErrorCodeName())) {
+        LOGGER.warn(
+            "Evolve-schema declined for channel {} at offset {} ({}): {}",
+            channelName,
+            kafkaSinkRecord.kafkaOffset(),
+            e.getSnowflakeErrorCode(),
+            e.getMessage());
+        snowflakeTelemetryChannelStatus.incEvolveSchemaRejectedCount();
+        streamingErrorHandler.handleError(e, kafkaSinkRecord);
+        // If we reach here, the error was tolerated (errors.tolerance=all)
+        snowflakeTelemetryChannelStatus.incErrorToleratedCount();
+        return EvolveSchemaStep.SKIP;
+      }
+      throw e;
     }
   }
 
@@ -361,6 +463,20 @@ public class SnowpipeStreamingPartitionChannel implements TopicPartitionChannel 
    * need its own large budget.
    */
   private void handleNonRetryableAppendRowFailure(SFException cause) {
+    recoverChannel(cause, "APPEND_ROW_FALLBACK");
+    snowflakeTelemetryChannelStatus.incAppendRowFallbackCount();
+  }
+
+  /**
+   * Reopens the channel after a short delay with jitter, for {@link
+   * #handleNonRetryableAppendRowFailure} and client-invalid evolve-schema errors. Both count toward
+   * {@link #MAX_CONSECUTIVE_RECOVERIES}.
+   *
+   * @param cause the error that triggered recovery
+   * @param reason reason for the recovery, used for logging
+   * @throws ConnectException if the circuit breaker has been exceeded
+   */
+  private void recoverChannel(SFException cause, String reason) {
     consecutiveRecoveryCount++;
     if (consecutiveRecoveryCount > MAX_CONSECUTIVE_RECOVERIES) {
       LOGGER.error(
@@ -389,8 +505,7 @@ public class SnowpipeStreamingPartitionChannel implements TopicPartitionChannel 
         this.channelName,
         consecutiveRecoveryCount,
         MAX_CONSECUTIVE_RECOVERIES);
-    reopenChannel("APPEND_ROW_FALLBACK");
-    snowflakeTelemetryChannelStatus.incAppendRowFallbackCount();
+    reopenChannel(reason);
   }
 
   private static void closeChannelWithoutFlushing(SnowflakeStreamingIngestChannel channel) {
