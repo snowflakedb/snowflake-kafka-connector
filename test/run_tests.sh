@@ -424,8 +424,10 @@ info "v3 plugin path: $V3_PLUGIN_PATH"
 if [ "$JMX_ENABLED" = "true" ]; then
     # Download Jolokia JMX agent for metrics scraping
     JOLOKIA_DIR="/tmp/jolokia"
-    JOLOKIA_VERSION="2.5.1"
-    JOLOKIA_JAR="$JOLOKIA_DIR/jolokia-agent.jar"
+    # 2.3.0 is the last Jolokia release built for Java 11; 2.4 and later need Java 17, and the
+    # fault_injection lane runs Kafka 3.9.2 on Java 11.
+    JOLOKIA_VERSION="2.3.0"
+    JOLOKIA_JAR="$JOLOKIA_DIR/jolokia-agent-${JOLOKIA_VERSION}.jar"
     mkdir -p "$JOLOKIA_DIR"
     if [ ! -f "$JOLOKIA_JAR" ]; then
         info "Downloading Jolokia JMX agent v${JOLOKIA_VERSION}..."

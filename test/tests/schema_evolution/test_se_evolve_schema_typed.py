@@ -1,0 +1,131 @@
+"""E2E tests for server-side schema evolution with Kafka Connect schemas.
+
+With snowflake.feature.evolve.schema.enabled=true and server_side validation, the connector
+sends each new value schema to the SDK's evolveSchema before appending. Columns are created
+with the types the schema declares, not types guessed from JSON values.
+
+Records are JSON with an embedded schema (JsonConverter schemas.enable=true), so the connector
+has a Kafka Connect schema to send. Evolve-schema is KC v4 only.
+"""
+
+from datetime import datetime
+from typing import Callable
+
+import pytest
+
+from lib.driver import KafkaDriver
+from lib.evolve_schema import (
+    BASE_MS,
+    ID_FIELD,
+    TIMESTAMP_NAME,
+    column_types,
+    envelope,
+    field,
+    start,
+    struct,
+)
+
+pytestmark = [
+    pytest.mark.schema_evolution,
+    pytest.mark.parametrize("connector_version", ["v4"], indirect=True),
+]
+
+TYPED_SCHEMA = struct(
+    ID_FIELD,
+    field("SMALL", "int16"),
+    field("EVENT_TIME", "int64", name=TIMESTAMP_NAME, version=1),
+)
+
+TYPED_COLUMNS = {
+    "RECORD_METADATA": "VARIANT",
+    "ID": "NUMBER(19,0)",
+    "SMALL": "NUMBER(5,0)",
+    "EVENT_TIME": "TIMESTAMP_NTZ(3)",
+}
+
+
+# create_custom_connector is last in each signature so the connector is torn down before the
+# table and its topic.
+
+
+def test_new_fields_get_schema_declared_types(
+    driver: KafkaDriver,
+    create_table: Callable,
+    wait_for_rows: Callable,
+    create_custom_connector: Callable,
+):
+    """New fields are added with the types the Kafka Connect schema declares.
+
+    SMALL is int16, so NUMBER(5,0). EVENT_TIME is a Timestamp, so TIMESTAMP_NTZ(3). Under
+    JSON-value inference, both would have come out as NUMBER(38,0).
+    """
+    table, connector = start(
+        driver, create_table, create_custom_connector, "evolve_schema_types"
+    )
+
+    record_count = 100
+    values = [
+        envelope(TYPED_SCHEMA, {"ID": i, "SMALL": i % 100, "EVENT_TIME": BASE_MS + i})
+        for i in range(record_count)
+    ]
+    driver.sendBytesData(table.name, values, [], partition=0)
+
+    wait_for_rows(table.name, record_count, connector_name=connector.name)
+
+    assert column_types(table) == TYPED_COLUMNS
+    rows = table.select(
+        '"SMALL", "EVENT_TIME"',
+        'WHERE RECORD_METADATA:"offset"::number = 0',
+    )
+    assert rows, "Expected row with offset 0"
+    assert rows[0]["SMALL"] == 0
+    assert rows[0]["EVENT_TIME"] == datetime(2023, 11, 14, 22, 13, 20)
+
+
+def test_second_schema_adds_only_its_new_columns(
+    driver: KafkaDriver,
+    create_table: Callable,
+    wait_for_rows: Callable,
+    create_custom_connector: Callable,
+):
+    """A second schema adds only the column that is missing, with its declared type.
+
+    Wave 1 creates ID, SMALL, EVENT_TIME. Wave 2 adds EXTRA, an int8, so NUMBER(3,0): JSON-value
+    inference would give NUMBER(38,0), so this fails if the second call is skipped. The earlier
+    columns keep their types, and wave-1 rows read NULL for EXTRA.
+    """
+    table, connector = start(
+        driver, create_table, create_custom_connector, "evolve_schema_second"
+    )
+
+    wave1_count = 50
+    wave1 = [
+        envelope(TYPED_SCHEMA, {"ID": i, "SMALL": 1, "EVENT_TIME": BASE_MS + i})
+        for i in range(wave1_count)
+    ]
+    driver.sendBytesData(table.name, wave1, [], partition=0)
+    wait_for_rows(table.name, wave1_count, connector_name=connector.name)
+
+    wave2_schema = {
+        **TYPED_SCHEMA,
+        "fields": TYPED_SCHEMA["fields"] + [field("EXTRA", "int8")],
+    }
+    wave2_count = 50
+    wave2 = [
+        envelope(
+            wave2_schema,
+            {"ID": 1000 + i, "SMALL": 2, "EVENT_TIME": BASE_MS + i, "EXTRA": 7},
+        )
+        for i in range(wave2_count)
+    ]
+    driver.sendBytesData(table.name, wave2, [], partition=0)
+    wait_for_rows(table.name, wave1_count + wave2_count, connector_name=connector.name)
+
+    assert column_types(table) == {**TYPED_COLUMNS, "EXTRA": "NUMBER(3,0)"}
+    nulls = table.select_scalar(
+        "count(*)",
+        f'WHERE RECORD_METADATA:"offset"::number < {wave1_count} AND "EXTRA" IS NULL',
+    )
+    assert nulls == wave1_count, (
+        f"Expected {wave1_count} wave-1 rows with NULL EXTRA, got {nulls}"
+    )
