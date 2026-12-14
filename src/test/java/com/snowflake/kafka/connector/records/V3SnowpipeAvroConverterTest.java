@@ -1,8 +1,8 @@
 package com.snowflake.kafka.connector.records;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.never;
@@ -521,8 +521,7 @@ class V3SnowpipeAvroConverterTest {
                     V3SnowpipeAvroConverter.READER_SCHEMA_CONFIG, EVENT_READER))
             .toConnectData(TOPIC, headers, payload)
             .value());
-    assertSame(
-        SchemaAndValue.NULL, converter(Collections.emptyMap()).toConnectData(TOPIC, headers, null));
+    assertNullValue(converter(Collections.emptyMap()).toConnectData(TOPIC, headers, null));
   }
 
   @Test
@@ -871,8 +870,43 @@ class V3SnowpipeAvroConverterTest {
   }
 
   @Test
-  void nullPayloadIsTombstone() {
-    assertSame(SchemaAndValue.NULL, converter(Collections.emptyMap()).toConnectData(TOPIC, null));
+  void nullPayloadIsAnEmptyNullValueRecordWithSchemaIdZero() {
+    assertNullValue(converter(Collections.emptyMap()).toConnectData(TOPIC, null));
+  }
+
+  @Test
+  void recordWithNoFieldsIsNotANullValue() throws Exception {
+    GenericRecord empty =
+        new GenericData.Record(SchemaBuilder.record("Empty").namespace("t").fields().endRecord());
+
+    SchemaAndValue converted =
+        converter(Collections.emptyMap()).toConnectData(TOPIC, serializer.serialize(TOPIC, empty));
+
+    assertEquals(Collections.emptyMap(), converted.value());
+    assertFalse(V3SnowpipeAvroConverter.isNullValue(converted.value()));
+  }
+
+  @Test
+  void nullValueRecordChangedAfterConversionIsNotANullValue() {
+    SchemaAndValue converted = converter(Collections.emptyMap()).toConnectData(TOPIC, null);
+    @SuppressWarnings("unchecked")
+    Map<String, Object> value = (Map<String, Object>) converted.value();
+    value.put("added", 1);
+
+    assertFalse(V3SnowpipeAvroConverter.isNullValue(value));
+  }
+
+  @Test
+  void otherValuesAreNotNullValues() {
+    assertFalse(V3SnowpipeAvroConverter.isNullValue(null));
+    assertFalse(V3SnowpipeAvroConverter.isNullValue(Collections.emptyMap()));
+  }
+
+  private static void assertNullValue(SchemaAndValue converted) {
+    assertNull(converted.schema());
+    assertEquals(Collections.emptyMap(), converted.value());
+    assertEquals(0, ((V3SnowpipeAvroRecord) converted.value()).schemaId());
+    assertTrue(V3SnowpipeAvroConverter.isNullValue(converted.value()));
   }
 
   @Test

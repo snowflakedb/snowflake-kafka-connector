@@ -14,6 +14,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.snowflake.ingest.streaming.SFException;
+import com.snowflake.kafka.connector.ConnectorConfigTools;
 import com.snowflake.kafka.connector.builder.SinkRecordBuilder;
 import com.snowflake.kafka.connector.config.SinkTaskConfig;
 import com.snowflake.kafka.connector.config.SinkTaskConfigTestBuilder;
@@ -28,6 +29,9 @@ import com.snowflake.kafka.connector.internal.streaming.v2.service.BatchOffsetFe
 import com.snowflake.kafka.connector.internal.streaming.v2.service.PartitionChannelManager;
 import com.snowflake.kafka.connector.internal.streaming.v2.service.ThreadPools;
 import com.snowflake.kafka.connector.records.SnowflakeSinkRecord;
+import com.snowflake.kafka.connector.records.V3SnowpipeAvroConverter;
+import io.confluent.kafka.serializers.AbstractKafkaSchemaSerDeConfig;
+import io.confluent.kafka.serializers.KafkaAvroSerializer;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -40,7 +44,11 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.stream.Collectors;
+import org.apache.avro.SchemaBuilder;
+import org.apache.avro.generic.GenericData;
+import org.apache.avro.generic.GenericRecord;
 import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.connect.data.SchemaAndValue;
 import org.apache.kafka.connect.sink.SinkRecord;
 import org.apache.kafka.connect.sink.SinkTaskContext;
 import org.junit.jupiter.api.AfterEach;
@@ -86,6 +94,93 @@ class SnowflakeSinkServiceV2Test {
   @AfterEach
   void tearDown() {
     ThreadPools.closeForTask(CONNECTOR_NAME);
+  }
+
+  // --- insert() null values ---
+
+  @Test
+  void insertWithIgnoreSkipsV3SnowpipeAvroNullValue() {
+    TopicPartitionChannel channel = readyChannelForPartition0();
+    SinkRecord record = v3SnowpipeAvroRecord(null);
+
+    serviceWith(ConnectorConfigTools.BehaviorOnNullValues.IGNORE)
+        .insert(Collections.singletonList(record));
+
+    verify(channel, never()).insertRecord(any());
+  }
+
+  @Test
+  void insertWithIgnoreKeepsV3SnowpipeAvroRecordWithNoFields() throws Exception {
+    TopicPartitionChannel channel = readyChannelForPartition0();
+    KafkaAvroSerializer serializer = new KafkaAvroSerializer();
+    serializer.configure(v3SnowpipeAvroRegistryConfig(), false);
+    GenericRecord empty =
+        new GenericData.Record(SchemaBuilder.record("Empty").namespace("t").fields().endRecord());
+    SinkRecord record = v3SnowpipeAvroRecord(serializer.serialize(TOPIC, empty));
+
+    serviceWith(ConnectorConfigTools.BehaviorOnNullValues.IGNORE)
+        .insert(Collections.singletonList(record));
+
+    verify(channel).insertRecord(record);
+  }
+
+  @Test
+  void insertWithDefaultKeepsV3SnowpipeAvroNullValue() {
+    TopicPartitionChannel channel = readyChannelForPartition0();
+    SinkRecord record = v3SnowpipeAvroRecord(null);
+
+    serviceWith(ConnectorConfigTools.BehaviorOnNullValues.DEFAULT)
+        .insert(Collections.singletonList(record));
+
+    verify(channel).insertRecord(record);
+  }
+
+  @Test
+  void insertWithIgnoreSkipsNullValue() {
+    TopicPartitionChannel channel = readyChannelForPartition0();
+    SinkRecord record = new SinkRecord(TOPIC, 0, null, null, null, null, 7);
+
+    serviceWith(ConnectorConfigTools.BehaviorOnNullValues.IGNORE)
+        .insert(Collections.singletonList(record));
+
+    verify(channel, never()).insertRecord(any());
+  }
+
+  private TopicPartitionChannel readyChannelForPartition0() {
+    TopicPartitionChannel channel = mockChannel("ch_0", false);
+    when(mockChannelManager.getChannel(new TopicPartition(TOPIC, 0)))
+        .thenReturn(Optional.of(channel));
+    return channel;
+  }
+
+  private SnowflakeSinkServiceV2 serviceWith(
+      ConnectorConfigTools.BehaviorOnNullValues behaviorOnNullValues) {
+    SnowflakeConnectionService mockConn = mock(SnowflakeConnectionService.class);
+    when(mockConn.isClosed()).thenReturn(false);
+    return new SnowflakeSinkServiceV2(
+        mockConn,
+        SinkTaskConfigTestBuilder.builder()
+            .connectorName(CONNECTOR_NAME)
+            .taskId("0")
+            .behaviorOnNullValues(behaviorOnNullValues)
+            .build(),
+        mockSinkTaskContext,
+        Optional.empty(),
+        () -> mockBatchOffsetFetcher,
+        () -> mockChannelManager,
+        TaskMetrics.noop());
+  }
+
+  private static SinkRecord v3SnowpipeAvroRecord(byte[] payload) {
+    V3SnowpipeAvroConverter converter = new V3SnowpipeAvroConverter();
+    converter.configure(v3SnowpipeAvroRegistryConfig(), false);
+    SchemaAndValue converted = converter.toConnectData(TOPIC, payload);
+    return new SinkRecord(TOPIC, 0, null, null, converted.schema(), converted.value(), 7);
+  }
+
+  private static Map<String, Object> v3SnowpipeAvroRegistryConfig() {
+    return Collections.singletonMap(
+        AbstractKafkaSchemaSerDeConfig.SCHEMA_REGISTRY_URL_CONFIG, "mock://sink-service-v2-test");
   }
 
   // --- insert() skip logic ---

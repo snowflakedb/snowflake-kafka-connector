@@ -5,6 +5,7 @@ Avro JSON rendering: unions unwrapped, date/time/timestamp values as raw
 numbers, bytes as an ISO-8859-1 string, fixed as signed bytes, decimals as
 numbers (exact integers when the scale is 0), and non-finite doubles as
 strings. It also stored the writer schema id in RECORD_METADATA:schema_id.
+A null value (a tombstone) was stored as {} with schema_id 0.
 
 v3 can't run on the Confluent platform here (its bundled Schema Registry
 classes clash with the platform's: "CelExecutor not a subtype of
@@ -101,11 +102,12 @@ def test_v3_snowpipe_avro_converter(
     driver.startConnectorWaitTime()
 
     driver.sendAvroSRData(topic, [VALUE], VALUE_SCHEMA)
+    driver.sendBytesData(topic, [None])
 
     table = Table(driver, topic)
-    wait_for_rows(table.name, 1, connector_name=connector.name)
+    wait_for_rows(table.name, 2, connector_name=connector.name)
 
-    row = table.select(
+    row, tombstone = table.select(
         "RECORD_CONTENT, RECORD_METADATA, "
         "RECORD_CONTENT:v::string AS V, "
         "RECORD_CONTENT:cust:email::string AS EMAIL, "
@@ -113,8 +115,9 @@ def test_v3_snowpipe_avro_converter(
         "RECORD_CONTENT:big::string AS BIG, "
         "TYPEOF(RECORD_CONTENT:big) AS BIG_TYPE, "
         "TYPEOF(RECORD_CONTENT:amt) AS AMT_TYPE, "
-        "TYPEOF(RECORD_CONTENT:ratio) AS RATIO_TYPE"
-    )[0]
+        "TYPEOF(RECORD_CONTENT:ratio) AS RATIO_TYPE",
+        "ORDER BY RECORD_METADATA:offset::NUMBER",
+    )
 
     content = json.loads(row["RECORD_CONTENT"])
     assert content == KC3_RECORD_CONTENT, row["RECORD_CONTENT"]
@@ -131,3 +134,8 @@ def test_v3_snowpipe_avro_converter(
     metadata = json.loads(row["RECORD_METADATA"])
     assert isinstance(metadata.get("schema_id"), int), row["RECORD_METADATA"]
     assert metadata["schema_id"] > 0, row["RECORD_METADATA"]
+
+    # KC v3-era tombstone detection keeps working.
+    assert json.loads(tombstone["RECORD_CONTENT"]) == {}, tombstone["RECORD_CONTENT"]
+    tombstone_metadata = json.loads(tombstone["RECORD_METADATA"])
+    assert tombstone_metadata.get("schema_id") == 0, tombstone["RECORD_METADATA"]
