@@ -1,7 +1,6 @@
 package com.snowflake.kafka.connector.records;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -72,9 +71,19 @@ class V3SnowpipeAvroConverterLimitsTest {
     assertEquals(0, metadata.get("key_schema_id"));
   }
 
+  /**
+   * KC v3.5.7 wrote this Snowpipe row for a null value: {@code
+   * {"content":{},"meta":{"topic":"t","offset":5,"partition":0,"schema_id":0}}}.
+   */
   @Test
-  void missingValueStaysNull() {
-    assertSame(SchemaAndValue.NULL, converter(false).toConnectData(TOPIC, null));
+  void missingValueStoresAnEmptyDocumentAndSchemaIdZero() {
+    SchemaAndValue converted = converter(false).toConnectData(TOPIC, null);
+
+    assertEquals("{}", content(converted));
+    Map<String, Object> metadata =
+        metadata(new SinkRecord(TOPIC, 0, null, null, converted.schema(), converted.value(), 5));
+    assertEquals(0, metadata.get("schema_id"));
+    assertEquals(5L, metadata.get("offset"));
   }
 
   @Test

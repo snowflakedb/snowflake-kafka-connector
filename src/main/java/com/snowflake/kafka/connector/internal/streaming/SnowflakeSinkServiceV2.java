@@ -26,6 +26,7 @@ import com.snowflake.kafka.connector.internal.streaming.v2.client.StreamingClien
 import com.snowflake.kafka.connector.internal.streaming.v2.service.BatchOffsetFetcher;
 import com.snowflake.kafka.connector.internal.streaming.v2.service.PartitionChannelManager;
 import com.snowflake.kafka.connector.internal.streaming.v2.service.ThreadPools;
+import com.snowflake.kafka.connector.records.V3SnowpipeAvroConverter;
 import com.snowflake.kafka.connector.streaming.iceberg.IcebergDDLTypes;
 import java.time.Clock;
 import java.time.Duration;
@@ -853,7 +854,7 @@ public class SnowflakeSinkServiceV2 implements SnowflakeSinkService {
     if (taskConfig.getBehaviorOnNullValues() == ConnectorConfigTools.BehaviorOnNullValues.DEFAULT) {
       return false;
     }
-    if (record.value() == null) {
+    if (record.value() == null || V3SnowpipeAvroConverter.isNullValue(record.value())) {
       LOGGER.debug(
           "Null valued record from topic '{}', partition {} and offset {} was skipped.",
           record.topic(),

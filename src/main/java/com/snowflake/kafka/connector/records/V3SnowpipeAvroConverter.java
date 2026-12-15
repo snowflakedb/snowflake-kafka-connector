@@ -43,8 +43,6 @@ import org.apache.kafka.connect.storage.Converter;
  *   <li>A map whose keys are different invalid UTF-8 byte sequences that decode to the same string
  *       keeps one of the values, and which one can differ.
  *   <li>An array or map block count of {@code Long.MIN_VALUE} is accepted instead of rejected.
- *   <li>A null value payload is returned as {@link SchemaAndValue#NULL}, so {@code
- *       behavior.on.null.values} decides whether a row is written.
  * </ul>
  *
  * <p>Every record that can't be converted, including one that fails because Schema Registry is
@@ -119,12 +117,13 @@ public final class V3SnowpipeAvroConverter implements Converter, Closeable {
   }
 
   /**
-   * Converts a Confluent-framed Avro record. A null value payload is a tombstone, and a null key
-   * payload is an empty key. Malformed payloads, unknown schema ids, Schema Registry failures, data
-   * that isn't an Avro record, records that can't be resolved to the reader schema, values that
-   * can't be mapped, values nested more than {@value V3SnowpipeAvroValueMapper#MAX_DEPTH} records,
-   * arrays, or maps deep, and values over the length limits Kafka Connector v3 enforced (names and
-   * map keys of {@value V3SnowpipeAvroValueMapper#MAX_NAME_LENGTH} characters, strings of {@value
+   * Converts a Confluent-framed Avro record. A null key or value payload is an empty document with
+   * schema id 0, and a null value stays a null value for {@code behavior.on.null.values}. Malformed
+   * payloads, unknown schema ids, Schema Registry failures, data that isn't an Avro record, records
+   * that can't be resolved to the reader schema, values that can't be mapped, values nested more
+   * than {@value V3SnowpipeAvroValueMapper#MAX_DEPTH} records, arrays, or maps deep, and values
+   * over the length limits Kafka Connector v3 enforced (names and map keys of {@value
+   * V3SnowpipeAvroValueMapper#MAX_NAME_LENGTH} characters, strings of {@value
    * V3SnowpipeAvroValueMapper#MAX_STRING_LENGTH} characters, numbers of {@value
    * V3SnowpipeAvroValueMapper#MAX_NUMBER_DIGITS} digits) throw {@link DataException}. So do values
    * nested deeper than the calling thread's stack can decode or map, which on a small stack can be
@@ -141,9 +140,10 @@ public final class V3SnowpipeAvroConverter implements Converter, Closeable {
       throw new IllegalStateException(getClass().getName() + " is not configured");
     }
     if (value == null) {
-      // As in Kafka Connector v3, a record without a key still has an empty key document and
+      // As in Kafka Connector v3, a missing key or value is stored as an empty document with
       // schema id 0 in RECORD_METADATA.
-      return isKey ? new SchemaAndValue(null, new V3SnowpipeAvroRecord(0)) : SchemaAndValue.NULL;
+      return new SchemaAndValue(
+          null, isKey ? new V3SnowpipeAvroRecord(0) : V3SnowpipeAvroRecord.nullValue());
     }
     Object datum;
     try {
@@ -176,6 +176,15 @@ public final class V3SnowpipeAvroConverter implements Converter, Closeable {
     } catch (RuntimeException | StackOverflowError e) {
       throw new DataException("Failed to convert Avro record for topic " + topic, e);
     }
+  }
+
+  /**
+   * Whether {@code value} is what this converter returns for a null value payload, so that {@code
+   * behavior.on.null.values=IGNORE} skips it as Kafka Connector v3 did. A record with no fields is
+   * not a null value.
+   */
+  public static boolean isNullValue(Object value) {
+    return value instanceof V3SnowpipeAvroRecord && ((V3SnowpipeAvroRecord) value).isNullValue();
   }
 
   /** The writer schema id in a Confluent-framed payload the deserializer has accepted. */
